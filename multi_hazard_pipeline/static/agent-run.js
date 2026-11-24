@@ -15,7 +15,7 @@ if (agentForm) {
     if (!agentForm.querySelector('input[name="runner"]:checked')) {
       event.preventDefault();
       message.classList.add('error');
-      message.textContent = 'Choose Claude Code or Codex (install and sign in to one of them first).';
+      message.textContent = 'Choose Claude Code, Codex or Antigravity (install and sign in to one of them first).';
       return;
     }
     message.classList.remove('error');

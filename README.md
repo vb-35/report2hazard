@@ -69,7 +69,7 @@ python -m multi_hazard_pipeline resume RUN_ARTIFACT_DIR
 
 ### Choosing the model provider
 
-Model provider profiles define the protocol and default model. HTTP profiles use `api = "openai"` or `api = "anthropic"` and can specify a service URL and an environment variable for the API key. Subscription profiles use `api = "claude_code"` or `api = "codex"` and use the installed CLI's sign-in. Put machine-specific settings in the gitignored `llm_providers.local.toml`. Profiles there extend or override the shared profiles by ID. [Shared provider profiles](llm_providers.toml)
+Model provider profiles define the protocol and default model. HTTP profiles use `api = "openai"` or `api = "anthropic"` and can specify a service URL and an environment variable for the API key. Subscription profiles use `api = "claude_code"`, `api = "codex"` or `api = "antigravity"` and use the installed CLI's sign-in. Put machine-specific settings in the gitignored `llm_providers.local.toml`. Profiles there extend or override the shared profiles by ID. [Shared provider profiles](llm_providers.toml)
 
 For example, a local override can configure an institutional router.
 
@@ -87,6 +87,9 @@ vision_base_url = "https://vision.example.org/v1"
 | `gpt` | OpenAI API (Responses) | `OPENAI_API_KEY` | `gpt-6.1` (check the IDs your account offers) |
 | `claude_code` | Claude Code subscription | Claude Code sign-in | `claude-opus-5-5` |
 | `codex` | ChatGPT subscription via Codex | `codex login` with ChatGPT | `gpt-6.2-sol` |
+| `antigravity` | Google account via the Antigravity CLI (`agy`) | run `agy` once to sign in | `default` (the CLI's choice; `agy models` lists IDs) |
+
+The Antigravity CLI runs each request with `agy -p` in an empty, sandboxed folder. Install it with the [official installer](https://antigravity.google/docs/install) and run `agy` once interactively to sign in. It cannot take report images in headless mode, so use another provider for steps with images. It has no setting for a separate sign-in folder (`config_dir`). Whether automated runs on a Google subscription are allowed is not settled in Google's documentation; check the Antigravity terms before using it unattended.
 
 To add another service (OpenRouter, Azure OpenAI, a local vLLM or Ollama server), copy a profile in the file and change its URL, key variable and model. Older runs recorded `openai` and `anthropic`; these remain aliases of `self_hosted` and `claude`.
 
@@ -117,11 +120,12 @@ Exit codes are 0 approved, 1 failed, 2 invalid command usage, 3 awaiting human r
 
 ### Segment a PDF report with a free agent
 
-Choose **Claude Code agent** or **Codex agent** under **Extraction method** on the start form to let the signed-in CLI read the PDFs and extract segments. The run page shows agent progress and lets you stop it. The agent interprets the report in its original language and supplies evidence quotes for each segment. The pipeline validates the candidate before opening it in the standard review workspace. Approved rows can go directly to localization.
+Choose **Claude Code agent**, **Codex agent** or **Antigravity agent** under **Extraction method** on the start form to let the signed-in CLI read the PDFs and extract segments. The run page shows agent progress and lets you stop it. The agent interprets the report in its original language and supplies evidence quotes for each segment. The pipeline validates the candidate before opening it in the standard review workspace. Approved rows can go directly to localization.
 
 ```sh
 python -m multi_hazard_pipeline segment-agent INPUT_DIR results --runner claude --effort low
 python -m multi_hazard_pipeline segment-agent INPUT_DIR results --runner codex --effort low
+python -m multi_hazard_pipeline segment-agent INPUT_DIR results --runner agy --effort low
 ```
 
 Supply the PDFs for one report together in `INPUT_DIR`. Use `--model` to select a model supported by the runner. The command uses the exit codes above and prints the run artifact directory for review or approval. If you use a separate CLI profile, point the provider's `config_dir` to its signed-in configuration folder.

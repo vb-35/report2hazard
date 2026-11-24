@@ -15,7 +15,7 @@
 #   label            name shown in the interface
 #   api              "openai" for any OpenAI-compatible HTTP API (self-hosted vLLM/llama.cpp/Ollama routers, the OpenAI
 #                    API, OpenRouter, Azure OpenAI, ...), "anthropic" for the Claude Messages API, "claude_code" for
-#                    Claude Code, or "codex" for the Codex CLI
+#                    Claude Code, "codex" for the Codex CLI, or "antigravity" for the Antigravity CLI (`agy`)
 #   model            default model ID; `models` lists other IDs offered as suggestions in the interface
 #   api_key_env      environment variable holding the API key (leave out for a local service without a key)
 #   base_url         service URL including the version path, e.g. https://api.openai.com/v1 ("openai" API only)
@@ -88,6 +88,15 @@ api = "codex"
 model = "gpt-6.2-sol"
 efforts = ["low", "medium", "high", "xhigh"]
 # config_dir = "~/.codex"
+
+# Google's Antigravity CLI (api = "antigravity"): each call runs `agy -p` once, sandboxed, with the CLI sign-in.
+# Install it (https://antigravity.google/docs/install) and run `agy` once interactively to sign in with Google.
+# model = "default" lets the CLI choose; `agy models` lists the IDs your account offers. agy has no setting for another
+# sign-in folder (config_dir), and it cannot take report images in headless mode.
+[providers.antigravity]
+label = "Antigravity CLI (Google)"
+api = "antigravity"
+model = "default"
 
 # Any other OpenAI-compatible service, for example OpenRouter or a local server. Remove the leading "# " to use it.
 # [providers.openrouter]

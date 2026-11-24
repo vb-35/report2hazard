@@ -169,7 +169,7 @@ def test_default_config_keeps_self_hosted_provider(monkeypatch):
         assert DEFAULT_CONFIG.llm.model == "nvidia/Qwen3.8-27B-NVFP4"
 
 
-@pytest.mark.parametrize("runner", ["claude", "codex"])
+@pytest.mark.parametrize("runner", ["claude", "codex", "agy"])
 @pytest.mark.parametrize("full_access", [False, True])
 def test_agent_commands(monkeypatch, tmp_path, runner, full_access):
     from segment_mapping import agent_launch
@@ -186,6 +186,13 @@ def test_agent_commands(monkeypatch, tmp_path, runner, full_access):
         assert str(run_dir) in command and str(tmp_path / "reports") in command
         assert str(tmp_path / "runs") not in command  # never the parent, which may hold other runs
         assert env == {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}
+    elif runner == "agy":
+        assert command[1] == "-p" and command[command.index("--input-format") + 1] == "stream-json"
+        assert command[command.index("--model") + 1] == "m1" and command[command.index("--effort") + 1] == "high"
+        assert ("--dangerously-skip-permissions" in command) == full_access
+        assert "--sandbox" not in command  # localization downloads data, so it keeps network access
+        assert str(run_dir) in command and str(tmp_path / "runs") not in command
+        assert env == {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
     else:
         assert command[1] == "exec" and command[-1] == "-" and "--ephemeral" in command
         assert ("--dangerously-bypass-approvals-and-sandbox" in command) == full_access

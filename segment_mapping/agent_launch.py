@@ -1,8 +1,8 @@
-"""Unattended free agent runs: hand the mapping prompt to Claude Code or Codex.
+"""Unattended free agent runs: hand the mapping prompt to Claude Code, Codex or the Antigravity CLI (agy).
 
 The agent works in the project folder with the same toolkit and prompt as a manual run. Everything the launcher
 records goes to RUN/agent/: the prompt, the exact command, the event transcript, the final message and a summary.
-Both CLIs use their own sign-in (a Claude or ChatGPT subscription, or an API key configured for the CLI).
+Each CLI uses its own sign-in (a Claude, ChatGPT or Google subscription, or an API key configured for the CLI).
 """
 from __future__ import annotations
 
@@ -59,6 +59,24 @@ def build_command(a, run_dir: Path, report: Path, last_message: Path) -> tuple[l
         env.update(CLAUDE_CODE_DISABLE_AUTO_MEMORY="1", CLAUDE_CODE_DISABLE_CLAUDE_MDS="1")
         if getattr(a, "config_dir", None):
             env["CLAUDE_CONFIG_DIR"] = a.config_dir
+    elif a.runner == "agy":
+        from multi_hazard_pipeline.agy_provider import DEFAULT_MODEL, ENV_CHANGES
+
+        # The prompt arrives on stdin as one stream-json user event (see stdin_payload).
+        command = [_executable("agy"), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+                   "--disable-slash-commands"]
+        if a.full_access:
+            command.append("--dangerously-skip-permissions")
+        elif segmentation:
+            command.append("--sandbox")  # reading the report and writing the run folder need no network
+        folders = [report.parent] if segmentation and not report.is_relative_to(cwd) else _outside_project(run_dir, report.parent)
+        for folder in folders:
+            command += ["--add-dir", str(folder)]
+        if a.model and a.model != DEFAULT_MODEL:
+            command += ["--model", a.model]
+        if a.effort:
+            command += ["--effort", a.effort]
+        env.update(ENV_CHANGES)
     else:
         command = [_executable("codex"), "exec", "--json", "--ephemeral", "--skip-git-repo-check",
                    "-C", str(cwd), "-o", str(last_message)]
@@ -83,9 +101,19 @@ def build_command(a, run_dir: Path, report: Path, last_message: Path) -> tuple[l
     return command, env
 
 
+def stdin_payload(runner: str, prompt: str) -> str:
+    if runner == "agy":
+        from multi_hazard_pipeline.agy_provider import user_event
+
+        return user_event(prompt)
+    return prompt
+
+
 def _final_text(runner: str, line: dict) -> str | None:
     if runner == "claude" and line.get("type") == "result":
         return line.get("result")
+    if runner == "agy" and line.get("event") == "result":
+        return (line.get("result") or {}).get("response")
     return None
 
 
@@ -102,6 +130,17 @@ def _progress(runner: str, line: dict) -> str | None:
                     return "says: " + block["text"].strip().splitlines()[0][:140]
         if kind == "result":
             return f"finished: {line.get('subtype')} after {line.get('num_turns')} turns"
+        return None
+    if runner == "agy":
+        if line.get("event") == "step_update":
+            step = line.get("step_update") or {}
+            if step.get("step_type") == "tool" and step.get("state") == "DONE":
+                parameters = (step.get("tool_info") or {}).get("parameters") or {}
+                detail = next((str(value) for value in parameters.values() if isinstance(value, str)), "")
+                return f"tool {step.get('tool_name')}: {detail[:140]}"
+        if line.get("event") == "result":
+            result = line.get("result") or {}
+            return f"finished: {result.get('status')} after {result.get('num_turns')} turns"
         return None
     item = line.get("item") or {}
     if kind == "item.completed" and item.get("type") == "command_execution":
@@ -172,7 +211,7 @@ def launch(a, prompt: str, *, log=_stderr, on_start=None) -> dict:
     env.update(env_changes)
     summary["started"] = _now()
     transcript = log_dir / "transcript.jsonl"
-    final = None
+    final, agy_status = None, None
     with transcript.open("w", encoding="utf-8") as out:
         process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
@@ -182,7 +221,7 @@ def launch(a, prompt: str, *, log=_stderr, on_start=None) -> dict:
                 on_start(process)
             log(f"{a.runner} started (process {process.pid})")
             try:
-                process.stdin.write(prompt)
+                process.stdin.write(stdin_payload(a.runner, prompt))
                 process.stdin.close()
             except (BrokenPipeError, OSError):
                 pass  # the agent exited at once (bad flag, no sign-in): its output below says why
@@ -198,6 +237,8 @@ def launch(a, prompt: str, *, log=_stderr, on_start=None) -> dict:
                 if not isinstance(line, dict):
                     continue
                 final = _final_text(a.runner, line) or final
+                if a.runner == "agy" and line.get("event") == "result":
+                    agy_status = (line.get("result") or {}).get("status")
                 note = _progress(a.runner, line)
                 if note:
                     log(f"[{a.runner}] {note}")
@@ -210,6 +251,10 @@ def launch(a, prompt: str, *, log=_stderr, on_start=None) -> dict:
             process.wait()
             raise
         code = process.wait()
+    if a.runner == "agy" and code == 0 and agy_status != "SUCCESS":
+        # agy can exit 0 after an ERROR result; report it as a failed run.
+        log(f"agy finished with status {agy_status or 'unknown (no result event)'}")
+        code = 1
     if final and not last_message.exists():
         last_message.write_text(final, encoding="utf-8")
     result_file = getattr(a, "result_file", "outputs/segments_map.html")

@@ -20,13 +20,14 @@
 <a class="button secondary" href="{{ url_for('provider_settings', new='openai') }}#editor">OpenAI-compatible service</a>
 <a class="button secondary" href="{{ url_for('provider_settings', new='anthropic') }}#editor">Claude API</a>
 <a class="button secondary" href="{{ url_for('provider_settings', new='claude_code') }}#editor">Claude Code subscription</a>
-<a class="button secondary" href="{{ url_for('provider_settings', new='codex') }}#editor">Codex subscription</a></div></div>
+<a class="button secondary" href="{{ url_for('provider_settings', new='codex') }}#editor">Codex subscription</a>
+<a class="button secondary" href="{{ url_for('provider_settings', new='antigravity') }}#editor">Antigravity CLI (Google)</a></div></div>
 <ul class="provider-list">
 {% for key, info in providers.items() %}{% set state = states[key] %}{% set source = sources[key] %}
 <li class="provider-card{% if editing and editing.id == key %} is-editing{% endif %}">
   <div class="provider-card__head">
     <div><h3>{{ info.label }}{% if key == default_id %} <span class="badge badge-default">Default</span>{% endif %}</h3>
-    <p class="provider-meta"><code>{{ key }}</code> · {{ {'openai': 'OpenAI-compatible API', 'anthropic': 'Claude API', 'claude_code': 'Claude Code CLI', 'codex': 'Codex CLI'}[info.api] }} · model <code>{{ info.model }}</code>
+    <p class="provider-meta"><code>{{ key }}</code> · {{ {'openai': 'OpenAI-compatible API', 'anthropic': 'Claude API', 'claude_code': 'Claude Code CLI', 'codex': 'Codex CLI', 'antigravity': 'Antigravity CLI'}[info.api] }} · model <code>{{ info.model }}</code>
     · {{ {'shared': 'shared file', 'local': 'this computer only', 'both': 'shared, changed on this computer'}[source] }}</p></div>
     <span class="badge {{ 'badge-ready' if state.ready else 'badge-missing' }}">{{ 'Ready' if state.ready else 'Not set up' }}</span>
   </div>
@@ -62,8 +63,8 @@
 <label>Id<input name="id" value="{{ editing.id }}" {% if not editing.is_new %}readonly{% endif %} required pattern="[a-z][a-z0-9_]*" placeholder="my_router">
 <small>Recorded in each run. Lowercase letters, digits and _.</small></label>
 <label>Name shown in the interface<input name="label" value="{{ editing.label }}" required></label>
-<label>API<select name="api" id="provider-api">{% for api in apis %}<option value="{{ api }}" {% if api == editing.api %}selected{% endif %}>{{ {'openai': 'OpenAI-compatible (vLLM, llama.cpp, Ollama, OpenAI, OpenRouter, Azure, …)', 'anthropic': 'Claude API (Anthropic Messages)', 'claude_code': 'Claude Code CLI (subscription sign-in)', 'codex': 'Codex CLI (subscription sign-in)'}[api] }}</option>{% endfor %}</select></label>
-<label>Default model<input name="model" value="{{ editing.model }}" required placeholder="the model ID the service expects"></label>
+<label>API<select name="api" id="provider-api">{% for api in apis %}<option value="{{ api }}" {% if api == editing.api %}selected{% endif %}>{{ {'openai': 'OpenAI-compatible (vLLM, llama.cpp, Ollama, OpenAI, OpenRouter, Azure, …)', 'anthropic': 'Claude API (Anthropic Messages)', 'claude_code': 'Claude Code CLI (subscription sign-in)', 'codex': 'Codex CLI (subscription sign-in)', 'antigravity': 'Antigravity CLI (Google sign-in)'}[api] }}</option>{% endfor %}</select></label>
+<label>Default model<input name="model" value="{{ editing.model }}" required placeholder="the model ID the service expects"><small data-for="antigravity"><code>default</code> lets the Antigravity CLI choose. List models with <code>agy models</code>.</small></label>
 <label class="wide">Other models offered as suggestions<textarea name="models" rows="3" placeholder="one per line">{{ editing.models | join('\n') }}</textarea></label>
 
 <label data-for="openai">Service URL<input name="base_url" value="{{ editing.base_url }}" placeholder="https://llm.example.org/v1"><small>Include the version path (…/v1).</small></label>

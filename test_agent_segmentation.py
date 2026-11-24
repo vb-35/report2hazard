@@ -47,7 +47,7 @@ class InlineExecutor:
         work()
 
 
-@pytest.mark.parametrize("provider", ["self_hosted", "claude", "claude_code", "codex"])
+@pytest.mark.parametrize("provider", ["self_hosted", "claude", "claude_code", "codex", "antigravity"])
 def test_pipeline_cli_and_web_extract_translate_edit_and_correct(monkeypatch, tmp_path, provider):
     monkeypatch.setenv("TW_LLM_API_KEY", "test")
     monkeypatch.setenv("TW_LLM_API_BASE_URL", "https://router.invalid/v1")
@@ -92,6 +92,17 @@ def test_pipeline_cli_and_web_extract_translate_edit_and_correct(monkeypatch, tm
             assert "ANTHROPIC_API_KEY" not in env
             payload = json.loads(json.loads(input)["message"]["content"][0]["text"])
             events = [{"type": "result", "subtype": "success", "structured_output": answer(payload)}]
+        elif provider == "antigravity":
+            assert Path(argv[0]).name == "agy" and argv[argv.index("--effort") + 1] == effort
+            assert "--sandbox" in argv and env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+            assert json.loads(Path(argv[argv.index("--json-schema") + 1]).read_text())["type"] == "object"
+            event = json.loads(input)
+            assert event["event"] == "user" and input.endswith("\n")
+            payload, _ = json.JSONDecoder().raw_decode(event["message"]["content"].split("Task:\n", 1)[1])
+            events = [{"event": "init", "conversation_id": "c1"},
+                      {"event": "result", "result": {"conversation_id": "c1", "status": "SUCCESS", "response": "",
+                                                     "structured_output": answer(payload),
+                                                     "usage": {"output_tokens": 3}}}]
         else:
             assert provider == "codex" and f"model_reasoning_effort={effort}" in argv
             payload, _ = json.JSONDecoder().raw_decode(input.split("Task:\n", 1)[1])
@@ -159,7 +170,7 @@ def make_pdf(path):
     writer.write(path)
 
 
-@pytest.mark.parametrize(("runner", "entry"), [("claude", "cli"), ("codex", "web")])
+@pytest.mark.parametrize(("runner", "entry"), [("claude", "cli"), ("codex", "web"), ("agy", "cli")])
 def test_free_agent_publishes_candidate_before_approval(monkeypatch, tmp_path, runner, entry):
     reports = tmp_path / "reports"
     reports.mkdir()
@@ -177,7 +188,13 @@ def test_free_agent_publishes_candidate_before_approval(monkeypatch, tmp_path, r
             write_json(cwd / agent_segmentation.RESULT_FILE, {"rows": [row(chunk) | CLASSIFICATION], "evaluation": REVIEW})
             if runner == "codex":
                 Path(command[command.index("-o") + 1]).write_text("Done.", encoding="utf-8")
-            self.stdout = iter(['{"type":"result","subtype":"success","result":"Done."}\n'])
+            if runner == "agy":
+                assert "--sandbox" in command and "stream-json" in command
+                self.stdout = iter(['{"event":"step_update","step_update":{"step_type":"tool","state":"DONE",'
+                                    '"tool_name":"write_file","tool_info":{"parameters":{"path":"x"}}}}\n',
+                                    '{"event":"result","result":{"status":"SUCCESS","response":"Done.","num_turns":2}}\n'])
+            else:
+                self.stdout = iter(['{"type":"result","subtype":"success","result":"Done."}\n'])
 
         def wait(self):
             return 0
@@ -201,7 +218,7 @@ def test_free_agent_publishes_candidate_before_approval(monkeypatch, tmp_path, r
     run_dir = manifest_path.parent
     manifest = read_json(manifest_path)
     assert manifest["status"] == "awaiting_human_review"
-    assert manifest["configuration"]["llm_provider"] == ("claude_code" if runner == "claude" else "codex")
+    assert manifest["configuration"]["llm_provider"] == agent_runs.RUNNER_APIS[runner]
     assert not (run_dir / "final_rows.json").exists()
     [candidate] = read_json(run_dir / "candidate_report.json")["rows"]
     assert candidate["evidence"][0]["provenance"]["page"] == 1
@@ -261,3 +278,41 @@ def test_agent_evaluation_uses_reported_issues_to_mark_failed_checks(tmp_path, m
     assert read_json(run_dir / "candidate_report.json")["rows"]
     evaluation = read_json(run_dir / "self_evaluation.json")
     assert evaluation["latest_evaluation"]["checks"]["categories_valid"] is False
+
+
+def test_antigravity_refuses_images_and_reports_quota_errors_as_retryable(monkeypatch):
+    from multi_hazard_pipeline.llm import _RequestError
+
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    client = ChatClient.from_config(LLMConfig(provider="antigravity", max_output_tokens=50).for_images())
+    with pytest.raises(Exception, match="cannot attach images"):
+        client.complete_json(system_prompt="Describe", user_payload={}, images=["data:image/png;base64,ZmFrZS1wbmc="],
+                             validate=lambda value: None)
+
+    calls = []
+
+    def command(argv, *, input, **kwargs):
+        calls.append(argv)
+        assert "--model" not in argv  # the "default" model lets agy choose
+        result = {"status": "ERROR", "error": "RESOURCE_EXHAUSTED: quota exceeded for this plan"}
+        return subprocess.CompletedProcess(argv, 1, json.dumps({"event": "result", "result": result}), "")
+
+    monkeypatch.setattr(subprocess, "run", command)
+    from multi_hazard_pipeline import agy_provider
+
+    chat = {"messages": [{"role": "system", "content": "S"}, {"role": "user", "content": "{}"}]}
+    with pytest.raises(_RequestError) as caught:
+        agy_provider.send(chat, profile={}, model="default", effort=None, timeout_seconds=5, max_output_tokens=None,
+                          images=None, schema=None, request_error=_RequestError)
+    assert caught.value.retryable and "quota exceeded" in str(caught.value) and len(calls) == 1
+
+
+def test_antigravity_status_needs_the_cli_and_no_config_dir(monkeypatch):
+    from multi_hazard_pipeline import agy_provider
+    from multi_hazard_pipeline.config import provider_status
+
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    assert any("`agy`" in problem for problem in provider_status("antigravity")["problems"])
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    assert provider_status("antigravity")["ready"]
+    assert agy_provider.status_problems({"config_dir": "~/.gemini-work"})

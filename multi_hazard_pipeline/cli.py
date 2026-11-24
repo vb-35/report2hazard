@@ -46,7 +46,7 @@ def parser() -> argparse.ArgumentParser:
     resume.add_argument("artifact_dir", help="the run folder (it contains manifest.json)")
     from .agent_runs import RUNNERS
 
-    agent = subcommands.add_parser("segment-agent", help="extract a PDF report with Claude Code or Codex for human review")
+    agent = subcommands.add_parser("segment-agent", help="extract a PDF report with Claude Code, Codex or the Antigravity CLI for human review")
     agent.add_argument("input_dir", help="directory containing companion PDFs for one report")
     agent.add_argument("output_dir", help="directory in which to create the run")
     agent.add_argument("--runner", choices=RUNNERS, required=True)

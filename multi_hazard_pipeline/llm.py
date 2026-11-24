@@ -82,6 +82,14 @@ def _check_images(images: list[str]) -> None:
         raise _RequestError("images must be PNG, JPEG or WebP base64 data URLs")
 
 
+def cli_transport(api: str) -> tuple[Any, str]:
+    """The module that sends one request through a subscription CLI, and the CLI's name."""
+    from . import agy_provider, claude_code_provider, codex_provider
+
+    return {"claude_code": (claude_code_provider, "Claude Code"), "codex": (codex_provider, "Codex"),
+            "antigravity": (agy_provider, "Antigravity CLI")}[api]
+
+
 class _RequestError(PipelineError):
     def __init__(self, message: str, *, retryable: bool = False, retry_after: float | None = None):
         super().__init__(message)
@@ -425,9 +433,7 @@ class ChatClient:
         return payload
 
     def _post_cli(self, *, timeout_seconds: float | None, images: list[str] | None, **kwargs: Any) -> dict[str, Any]:
-        from . import claude_code_provider, codex_provider
-
-        transport = claude_code_provider if self.config.api == "claude_code" else codex_provider
+        transport, _ = cli_transport(self.config.api)
         chat = json.loads(self._request_body(images=images, **kwargs))
         return transport.send(chat, profile=self.config.profile, model=self.config.model,
                     effort=effective_effort(self.config.reasoning_effort, self.config.profile),

@@ -103,8 +103,9 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 PROVIDERS_FILE = PROJECT_DIR / "llm_providers.toml"
 LOCAL_PROVIDERS_FILE = PROJECT_DIR / "llm_providers.local.toml"
 # "claude_code": the Claude Code CLI with the sign-in in `config_dir` (a Claude subscription; no API key is used).
-PROVIDER_APIS = ("openai", "anthropic", "claude_code", "codex")
-CLI_APIS = ("claude_code", "codex")
+# "antigravity": the Antigravity CLI (`agy`) with its Google sign-in (or its own Gemini API key setting).
+PROVIDER_APIS = ("openai", "anthropic", "claude_code", "codex", "antigravity")
+CLI_APIS = ("claude_code", "codex", "antigravity")
 CODEX_EFFORTS = ("low", "medium", "high", "xhigh")
 PROFILE_DEFAULTS: dict[str, Any] = {
     "label": "", "api": "openai", "model": "", "models": [], "api_key_env": "", "base_url": "", "base_url_env": "",
@@ -122,6 +123,7 @@ BUILTIN_PROVIDERS: dict[str, Any] = {
                    "api_key_env": "ANTHROPIC_API_KEY"},
         "claude_code": {"label": "Claude Code subscription", "api": "claude_code", "model": "claude-opus-5-5"},
         "codex": {"label": "Codex subscription", "api": "codex", "model": "gpt-6.2-sol", "efforts": CODEX_EFFORTS},
+        "antigravity": {"label": "Antigravity CLI (Google)", "api": "antigravity", "model": "default"},
     },
 }
 
@@ -339,12 +341,14 @@ def provider_status(provider: str) -> dict[str, Any]:
     problems, notes = [], []
     key_env = profile["api_key_env"]
     if profile["api"] in CLI_APIS:
-        from . import claude_code_provider, codex_provider
+        from .llm import cli_transport
 
-        transport, label = ((claude_code_provider, "Claude Code") if profile["api"] == "claude_code"
-                            else (codex_provider, "Codex"))
+        transport, label = cli_transport(profile["api"])
         problems = transport.status_problems(profile)
-        notes.append(f"{label} sign-in in {transport.config_dir(profile) or 'the default folder'}; no API key is used")
+        if profile["api"] == "antigravity":
+            notes.append("Antigravity CLI sign-in (Google account in the system keyring, or its own Gemini API key setting)")
+        else:
+            notes.append(f"{label} sign-in in {transport.config_dir(profile) or 'the default folder'}; no API key is used")
         return {"id": profile["id"], "label": profile["label"], "api": profile["api"], "model": profile["model"],
                 "base_url": "", "key_env": "", "key_set": False, "ready": not problems, "problems": problems,
                 "notes": notes}

@@ -1,4 +1,4 @@
-"""Launch, stop and monitor Claude Code or Codex for localization or segmentation."""
+"""Launch, stop and monitor Claude Code, Codex or the Antigravity CLI for localization or segmentation."""
 from __future__ import annotations
 
 import argparse
@@ -23,7 +23,11 @@ RUNNERS: dict[str, dict[str, Any]] = {
                "model_hint": "e.g. claude-opus-5-5 or claude-sonnet-5-5; empty = Claude Code default"},
     "codex": {"label": "Codex", "efforts": ("minimal", "low", "medium", "high", "xhigh"),
               "model_hint": "empty = Codex default model"},
+    "agy": {"label": "Antigravity", "efforts": ("low", "medium", "high", "xhigh", "max"),
+            "model_hint": "empty = Antigravity default model (list them with `agy models`)"},
 }
+# The provider API that records the run and serves later corrections and edits.
+RUNNER_APIS = {"claude": "claude_code", "codex": "codex", "agy": "antigravity"}
 BUSY = {"queued", "running", "stopping"}
 STATUS_LABELS = {"queued": "Waiting to start", "running": "Agent working", "stopping": "Stopping",
                  "completed": "Map delivered", "failed": "Failed", "stopped": "Stopped",
@@ -55,7 +59,7 @@ def model_label(runner: str, model: str | None, effort: str | None) -> str:
 
 def runner_settings(runner: str, model: str | None, effort: str | None) -> tuple[str | None, str | None]:
     if runner not in RUNNERS:
-        raise PipelineError(f"Choose Claude Code or Codex (got {runner!r}).")
+        raise PipelineError(f"Choose {', '.join(item['label'] for item in RUNNERS.values())} (got {runner!r}).")
     if shutil.which(runner) is None:
         raise PipelineError(f"{RUNNERS[runner]['label']} (`{runner}`) is not installed or not on PATH.")
     model, effort = (model or "").strip() or None, (effort or "").strip().lower() or None
@@ -145,7 +149,7 @@ def create_segmentation_run(input_dir: Path, root: Path, *, runner: str, model: 
     )
     if not paths or any(path.suffix.lower() != ".pdf" or not path.is_file() for path in paths):
         raise PipelineError("Agent segmentation requires one or more companion PDF files.")
-    api = "claude_code" if runner == "claude" else "codex"
+    api = RUNNER_APIS[runner]
     provider = api if PROVIDERS.get(api, {}).get("api") == api else next(
         (key for key, profile in PROVIDERS.items() if profile["api"] == api), None
     )
@@ -264,7 +268,7 @@ def start_agent_run(run_dir: Path, log_hook: Callable[[str], None] | None = None
 
         args.cwd = str(folder)
         args.result_file = RESULT_FILE
-        api = "claude_code" if agent["runner"] == "claude" else "codex"
+        api = RUNNER_APIS[agent["runner"]]
         from .claude_code_provider import config_dir
 
         profile = PROVIDERS.get(manifest["configuration"]["llm_provider"], {})
