@@ -63,7 +63,7 @@ def build_command(a, run_dir: Path, report: Path, last_message: Path) -> tuple[l
         from multi_hazard_pipeline.agy_provider import DEFAULT_MODEL, ENV_CHANGES
 
         # The prompt arrives on stdin as one stream-json user event (see stdin_payload).
-        command = [_executable("agy"), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+        command = [_executable("agy"), "--input-format", "stream-json", "--output-format", "stream-json",
                    "--disable-slash-commands"]
         if a.full_access:
             command.append("--dangerously-skip-permissions")
@@ -76,6 +76,7 @@ def build_command(a, run_dir: Path, report: Path, last_message: Path) -> tuple[l
             command += ["--model", a.model]
         if a.effort:
             command += ["--effort", a.effort]
+        command.append("-p=")
         env.update(ENV_CHANGES)
     else:
         command = [_executable("codex"), "exec", "--json", "--ephemeral", "--skip-git-repo-check",

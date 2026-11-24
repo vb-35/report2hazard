@@ -89,7 +89,7 @@ vision_base_url = "https://vision.example.org/v1"
 | `codex` | ChatGPT subscription via Codex | `codex login` with ChatGPT | `gpt-6.2-sol` |
 | `antigravity` | Google account via the Antigravity CLI (`agy`) | run `agy` once to sign in | `default` (the CLI's choice; `agy models` lists IDs) |
 
-The Antigravity CLI runs each request with `agy -p` in an empty, sandboxed folder. Install it with the [official installer](https://antigravity.google/docs/install) and run `agy` once interactively to sign in. It cannot take report images in headless mode, so use another provider for steps with images. It has no setting for a separate sign-in folder (`config_dir`). Whether automated runs on a Google subscription are allowed is not settled in Google's documentation; check the Antigravity terms before using it unattended.
+The Antigravity CLI runs each request with `agy -p` in an empty, sandboxed folder. Install it with the [official installer](https://antigravity.google/docs/install) and run `agy` once interactively to sign in. Report images are saved as temporary files and inspected with the native file-viewing tool; stream-json itself accepts only text blocks. It has no setting for a separate sign-in folder (`config_dir`). Whether automated runs on a Google subscription are allowed is not settled in Google's documentation; check the Antigravity terms before using it unattended.
 
 To add another service (OpenRouter, Azure OpenAI, a local vLLM or Ollama server), copy a profile in the file and change its URL, key variable and model. Older runs recorded `openai` and `anthropic`; these remain aliases of `self_hosted` and `claude`.
 

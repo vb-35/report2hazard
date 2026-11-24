@@ -92,7 +92,7 @@ efforts = ["low", "medium", "high", "xhigh"]
 # Google's Antigravity CLI (api = "antigravity"): each call runs `agy -p` once, sandboxed, with the CLI sign-in.
 # Install it (https://antigravity.google/docs/install) and run `agy` once interactively to sign in with Google.
 # model = "default" lets the CLI choose; `agy models` lists the IDs your account offers. agy has no setting for another
-# sign-in folder (config_dir), and it cannot take report images in headless mode.
+# sign-in folder (config_dir), and report images use temporary files plus its native file-viewing tool.
 [providers.antigravity]
 label = "Antigravity CLI (Google)"
 api = "antigravity"

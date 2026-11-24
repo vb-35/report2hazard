@@ -280,14 +280,22 @@ def test_agent_evaluation_uses_reported_issues_to_mark_failed_checks(tmp_path, m
     assert evaluation["latest_evaluation"]["checks"]["categories_valid"] is False
 
 
-def test_antigravity_refuses_images_and_reports_quota_errors_as_retryable(monkeypatch):
+def test_antigravity_images_and_reports_quota_errors_as_retryable(monkeypatch):
     from multi_hazard_pipeline.llm import _RequestError
 
     monkeypatch.setattr("shutil.which", lambda name: name)
+    def image_command(argv, *, input, cwd, **kwargs):
+        prompt = json.loads(input)["message"]["content"]
+        image = Path(cwd) / "image_001.png"
+        assert image.read_bytes() == b"fake-png"
+        assert str(image) in prompt and "visually inspect every" in prompt
+        result = {"status": "SUCCESS", "structured_output": {"seen": True}}
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"event": "result", "result": result}), "")
+
+    monkeypatch.setattr(subprocess, "run", image_command)
     client = ChatClient.from_config(LLMConfig(provider="antigravity", max_output_tokens=50).for_images())
-    with pytest.raises(Exception, match="cannot attach images"):
-        client.complete_json(system_prompt="Describe", user_payload={}, images=["data:image/png;base64,ZmFrZS1wbmc="],
-                             validate=lambda value: None)
+    client.complete_json(system_prompt="Describe", user_payload={}, images=["data:image/png;base64,ZmFrZS1wbmc="],
+                         validate=lambda value: None)
 
     calls = []
 

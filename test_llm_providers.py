@@ -187,7 +187,7 @@ def test_agent_commands(monkeypatch, tmp_path, runner, full_access):
         assert str(tmp_path / "runs") not in command  # never the parent, which may hold other runs
         assert env == {"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1"}
     elif runner == "agy":
-        assert command[1] == "-p" and command[command.index("--input-format") + 1] == "stream-json"
+        assert "-p=" in command and command[command.index("--input-format") + 1] == "stream-json"
         assert command[command.index("--model") + 1] == "m1" and command[command.index("--effort") + 1] == "high"
         assert ("--dangerously-skip-permissions" in command) == full_access
         assert "--sandbox" not in command  # localization downloads data, so it keeps network access

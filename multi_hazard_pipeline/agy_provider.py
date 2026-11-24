@@ -7,6 +7,7 @@ stream-json user event, so large payloads never reach the command line.
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -66,9 +67,6 @@ def send(chat: dict[str, Any], *, profile: dict[str, Any], model: str, effort: s
     executable = shutil.which(EXECUTABLE)
     if not executable:
         raise request_error("the `agy` command (Antigravity CLI) is not on PATH")
-    if images:
-        raise request_error("the Antigravity CLI cannot attach images in headless mode; use another provider for "
-                            "requests with report images")
     turns = chat["messages"]
     rules = ("Answer directly using only the supplied context. Do not use tools, read files or run commands. "
              "Return only one complete JSON object without Markdown.")
@@ -79,7 +77,25 @@ def send(chat: dict[str, Any], *, profile: dict[str, Any], model: str, effort: s
         prompt.extend(("Your previous answer:\n" + turns[2]["content"], turns[3]["content"]))
     env = os.environ | ENV_CHANGES
     with tempfile.TemporaryDirectory(prefix="agy_call_") as work:
-        command = [executable, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+        if images:
+            paths = []
+            for index, data_url in enumerate(images, 1):
+                header, encoded = data_url.split(",", 1)
+                suffix = {"data:image/png;base64": ".png", "data:image/jpeg;base64": ".jpg",
+                          "data:image/webp;base64": ".webp"}.get(header)
+                if suffix is None:
+                    raise request_error("Unsupported Antigravity image data URL")
+                path = Path(work) / f"image_{index:03d}{suffix}"
+                path.write_bytes(base64.b64decode(encoded, validate=True))
+                paths.append(str(path))
+            prompt[1] = ("Answer using the supplied context and images. Use your native view_file/read_file tool "
+                         "to visually inspect every listed image in order. Do not run commands or read other files. "
+                         "If an image cannot be viewed, report that limitation; do not invent observations. "
+                         "Return only one complete JSON object without Markdown.")
+            if max_output_tokens:
+                prompt[1] += f" Keep your entire output within {max_output_tokens} tokens."
+            prompt.append("Supplied images in attachment order:\n" + "\n".join(paths))
+        command = [executable, "--input-format", "stream-json", "--output-format", "stream-json",
                    "--sandbox", "--disable-slash-commands"]
         if schema:
             schema_file = Path(work) / "schema.json"
@@ -89,6 +105,7 @@ def send(chat: dict[str, Any], *, profile: dict[str, Any], model: str, effort: s
             command += ["--model", model]
         if effort:
             command += ["--effort", effort]
+        command.append("-p=")
         try:
             done = subprocess.run(command, input=user_event("\n\n".join(prompt)), capture_output=True, text=True,
                                   encoding="utf-8", errors="replace", cwd=work, env=env, timeout=timeout_seconds)
