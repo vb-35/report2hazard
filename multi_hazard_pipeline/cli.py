@@ -9,7 +9,7 @@ from pathlib import Path
 from .config import DEFAULT_CONFIG, EFFORT_LEVELS, llm_from_choices, provider_choices
 from .human_review import approve_run, reject_run, request_correction
 from .llm import ChatClient, check_connection
-from .pipeline import run_pipeline
+from .pipeline import execute_run, run_pipeline
 from .splitter import split_event_reports
 
 
@@ -22,7 +22,7 @@ EXIT_CODES = {
 }
 
 
-COMMANDS = {"run", "segment-agent", "split", "approve", "reject", "correct", "serve", "localize", "analyze-image", "providers"}
+COMMANDS = {"run", "resume", "segment-agent", "split", "approve", "reject", "correct", "serve", "localize", "analyze-image", "providers"}
 
 
 def add_model_options(command: argparse.ArgumentParser) -> None:
@@ -41,6 +41,9 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("input_dir")
     run.add_argument("output_dir", nargs="?", default="results")
     add_model_options(run)
+    resume = subcommands.add_parser(
+        "resume", help="continue a failed or interrupted run from its last saved stage, with the run's provider and model")
+    resume.add_argument("artifact_dir", help="the run folder (it contains manifest.json)")
     from .agent_runs import RUNNERS
 
     agent = subcommands.add_parser("segment-agent", help="extract a PDF report with Claude Code or Codex for human review")
@@ -143,6 +146,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     elif args.command == "run":
         result = run_pipeline(args.input_dir, args.output_dir, config)
+    elif args.command == "resume":
+        from .errors import PipelineError
+
+        try:
+            result = execute_run(args.artifact_dir, DEFAULT_CONFIG, resume=True)
+        except (OSError, PipelineError) as exc:
+            print(f"resume failed: {exc}", file=sys.stderr)
+            return 1
     elif args.command == "segment-agent":
         from .agent_runs import create_segmentation_run, start_agent_run, stop_agent_run
         from .core import read_json, resolve_path

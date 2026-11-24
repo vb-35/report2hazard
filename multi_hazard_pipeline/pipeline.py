@@ -449,14 +449,71 @@ def create_human_review(manifest: dict[str, Any], candidate: dict[str, Any]) -> 
     }
 
 
+RESUMABLE_STATUSES = {"failed", "running", "stopping"}
+
+
+def resumable_outputs(run_dir: Path) -> dict[str, Any]:
+    """Saved stage outputs a failed or interrupted run can continue from, in a mutually consistent state.
+
+    Before self-evaluation the stages run once in order, so every saved file up to the first missing one is valid.
+    Once self-evaluation has saved its history, a correction round may have overwritten segments, classifications
+    or the candidate before failing; the run then continues from the last evaluated candidate (or, when the round
+    had already built its new candidate, from that candidate, which is evaluated first).
+    """
+    def load(filename: str) -> Any:
+        path = run_dir / filename
+        return read_json(path) if path.is_file() else None
+
+    outputs: dict[str, Any] = {}
+    for key, filename in (("source", "source.json"), ("translated", "translated.json"),
+                          ("segments", "segments.json"), ("classified", "classified.json"),
+                          ("candidate", "candidate_report.json")):
+        value = load(filename)
+        if value is None:
+            break
+        outputs[key] = value
+    history = load("self_evaluation.json")
+    candidate = outputs.get("candidate")
+    if history is None or candidate is None:
+        return outputs  # first pass: the candidate is rebuilt from the classifications
+    if candidate["candidate_revision"] not in (history.get("candidate_revision"), history.get("candidate_revision", 0) + 1):
+        raise PipelineError("The saved candidate and self-evaluation do not belong together; start a new run instead.")
+    # The candidate rows carry every segment and classification field, so they rebuild a consistent pair.
+    rows = [{key: value for key, value in row.items()} for row in candidate["rows"]]
+    for row in rows:
+        row["evidence"] = [{"chunk_id": item["chunk_id"], "quote": item["quote"]} for item in row["evidence"]]
+    doc_id = candidate.get("doc_id") or (outputs.get("classified") or {}).get("doc_id")
+    outputs["classified"] = {"doc_id": doc_id, "status": "pass", "rows": rows}
+    outputs["segments"] = {"doc_id": doc_id, "status": "pass",
+                           "segments": [{key: row[key] for key in SEGMENT_KEYS if key in row} for row in rows]}
+    outputs["history"] = history
+    outputs["unevaluated_candidate"] = candidate["candidate_revision"] != history.get("candidate_revision")
+    return outputs
+
+
+SEGMENT_KEYS = ("segment", "causal_order", "predecessor_segment_ids", "event", "process", "evidence")
+
+
 def execute_run(
     artifact_dir: str | Path,
     config: PipelineConfig = DEFAULT_CONFIG,
     *,
     client: ChatClient | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
+    """Run the pipeline for a created run. With resume, continue a failed or interrupted run from its saved outputs."""
     run_dir = resolve_path(artifact_dir)
     manifest = read_json(run_dir / "manifest.json")
+    saved: dict[str, Any] = {}
+    if resume:
+        if manifest.get("status") not in RESUMABLE_STATUSES:
+            raise PipelineError(f"Only a failed or interrupted run can be resumed; this run is {manifest.get('status')!r}.")
+        saved = resumable_outputs(run_dir)
+        manifest.setdefault("resumes", []).append({
+            "timestamp": utc_now(), "failed_stage": manifest.get("current_stage"),
+            "reused": [key for key in ("source", "translated", "segments", "classified", "candidate", "history")
+                       if key in saved],
+        })
     config = recorded_language_config(config, manifest)
     manifest["status"] = "running"
     manifest["worker"] = worker_marker()  # lets a restarted interface recognise this run as interrupted
@@ -464,11 +521,14 @@ def execute_run(
     active_stage = "extraction"
     try:
         set_stage(run_dir, manifest, active_stage, progress=10)
-        source = source_agent(
-            input_paths, manifest["doc_id"], max_chunk_chars=min(2000, max(1, config.batch_max_chars // 4))
-        )
-        source["report_grouping_rule"] = REPORT_GROUPING_RULE
-        write_json(run_dir / "source.json", source)
+        if "source" in saved:
+            source = saved["source"]
+        else:
+            source = source_agent(
+                input_paths, manifest["doc_id"], max_chunk_chars=min(2000, max(1, config.batch_max_chars // 4))
+            )
+            source["report_grouping_rule"] = REPORT_GROUPING_RULE
+            write_json(run_dir / "source.json", source)
         manifest["stages"][active_stage] = "completed"
 
         llm_client = client or ChatClient.from_config(config.llm)
@@ -476,34 +536,66 @@ def execute_run(
             llm_client = replace(llm_client, timing_path=run_dir / "timings.jsonl")
         active_stage = "translation"
         set_stage(run_dir, manifest, active_stage, progress=20)
-        translated = translation_agent(llm_client, source, config=config)
-        write_json(run_dir / "translated.json", translated)
+        if "translated" in saved:
+            translated = saved["translated"]
+        else:
+            translated = translation_agent(llm_client, source, config=config)
+            write_json(run_dir / "translated.json", translated)
         record_translation_outcome(manifest, translated)
 
-        active_stage = "segmentation"
-        set_stage(run_dir, manifest, active_stage, progress=35)
-        segments = segment_agent(llm_client, translated, config)
-        write_json(run_dir / "segments.json", segments)
-        manifest["stages"][active_stage] = "completed"
+        if "history" in saved:
+            segments, classified, candidate, history = saved["segments"], saved["classified"], saved["candidate"], saved["history"]
+            write_json(run_dir / "segments.json", segments)
+            write_json(run_dir / "classified.json", classified)
+            for stage in ("segmentation", "categorization", "candidate_report"):
+                manifest["stages"][stage] = "completed"
+            active_stage = "self_evaluation"
+            set_stage(run_dir, manifest, active_stage, progress=75)
+            if saved["unevaluated_candidate"]:
+                # The failed correction round had built its candidate; evaluate it to complete that round.
+                evaluation = review_agent(llm_client, candidate, translated, config)
+                manifest["correction_rounds"] += 1
+                history["correction_rounds"].append({
+                    "round": manifest["correction_rounds"], "identified_issues": history["latest_evaluation"]["issues"],
+                    "stages_rerun": [], "resumed": True, "resulting_evaluation": evaluation, "timestamp": utc_now(),
+                })
+                history["evaluations"].append(
+                    {"round": manifest["correction_rounds"], "evaluation": evaluation, "timestamp": utc_now()})
+                history.update(latest_evaluation=evaluation, status=evaluation["status"],
+                               candidate_revision=candidate["candidate_revision"])
+                write_json(run_dir / "self_evaluation.json", history)
+                save_manifest(run_dir, manifest)
+        else:
+            active_stage = "segmentation"
+            set_stage(run_dir, manifest, active_stage, progress=35)
+            if "segments" in saved:
+                segments = saved["segments"]
+            else:
+                segments = segment_agent(llm_client, translated, config)
+                write_json(run_dir / "segments.json", segments)
+            manifest["stages"][active_stage] = "completed"
 
-        active_stage = "categorization"
-        set_stage(run_dir, manifest, active_stage, progress=50)
-        classified = classification_agent(llm_client, segments, config)
-        write_json(run_dir / "classified.json", classified)
-        manifest["stages"][active_stage] = "completed"
+            active_stage = "categorization"
+            set_stage(run_dir, manifest, active_stage, progress=50)
+            if "classified" in saved:
+                classified = saved["classified"]
+            else:
+                classified = classification_agent(llm_client, segments, config)
+                write_json(run_dir / "classified.json", classified)
+            manifest["stages"][active_stage] = "completed"
 
-        active_stage = "candidate_report"
-        set_stage(run_dir, manifest, active_stage, progress=60)
-        candidate = build_candidate_report(manifest["run_id"], classified, source, 1)
-        write_json(run_dir / "candidate_report.json", candidate)
-        manifest["stages"][active_stage] = "completed"
+            active_stage = "candidate_report"
+            set_stage(run_dir, manifest, active_stage, progress=60)
+            candidate = build_candidate_report(manifest["run_id"], classified, source, 1)
+            write_json(run_dir / "candidate_report.json", candidate)
+            manifest["stages"][active_stage] = "completed"
 
-        active_stage = "self_evaluation"
-        set_stage(run_dir, manifest, active_stage, progress=75)
-        evaluation = review_agent(llm_client, candidate, translated, config)
-        history = initial_evaluation_history(evaluation)
-        history["candidate_revision"] = candidate["candidate_revision"]
-        write_json(run_dir / "self_evaluation.json", history)
+            active_stage = "self_evaluation"
+            set_stage(run_dir, manifest, active_stage, progress=75)
+            evaluation = review_agent(llm_client, candidate, translated, config)
+            history = initial_evaluation_history(evaluation)
+            history["candidate_revision"] = candidate["candidate_revision"]
+            write_json(run_dir / "self_evaluation.json", history)
         segments, classified, candidate, history = correct_until_terminal(
             client=llm_client,
             source=source,

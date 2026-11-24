@@ -61,6 +61,12 @@ Run through self-evaluation:
 python -m multi_hazard_pipeline run INPUT_DIR results
 ```
 
+Continue a failed or interrupted run (for example after a subscription usage limit) from its last saved stage. It keeps the run's provider and model and reuses finished stages; a failed correction round is repeated from the last evaluated candidate.
+
+```powershell
+python -m multi_hazard_pipeline resume RUN_ARTIFACT_DIR
+```
+
 ### Choosing the model provider
 
 Model provider profiles define the protocol and default model. HTTP profiles use `api = "openai"` or `api = "anthropic"` and can specify a service URL and an environment variable for the API key. Subscription profiles use `api = "claude_code"` or `api = "codex"` and use the installed CLI's sign-in. Put machine-specific settings in the gitignored `llm_providers.local.toml`. Profiles there extend or override the shared profiles by ID. [Shared provider profiles](llm_providers.toml)
