@@ -34,7 +34,7 @@
         <span><strong>Single report</strong><span class="hint">Analyze one report supplied as one or more related files.</span></span></label>
       <label class="choice"><input type="radio" name="report_mode" value="multi" required>
         <span class="choice-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M5 5.5h10l3 3v10H5zM15 5.5v4h3"/><path d="M8 13h7M8 16h5"/></svg></span>
-        <span><strong>Report collection</strong><span class="hint">Process multiple event reports individually.</span></span></label>
+        <span><strong>Report collection</strong><span class="hint">Split a combined PDF or process each selected file as its own report.</span></span></label>
     </fieldset>
     <label class="upload-zone"><span class="upload-zone__icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M12 16V4m0 0-4 4m4-4 4 4M5 15.5v3h14v-3"/></svg></span>
       <span class="upload-zone__title">Drop your reports here</span><span class="upload-zone__browse">or browse files</span>
@@ -42,7 +42,6 @@
       <span class="hint">PDF, DOCX, TXT · Maximum 100 MB</span>
     </label>
     <p class="selected-files hint" id="selected-files" aria-live="polite">No files selected</p>
-    <p class="hint upload-guidance">Multiple files are supported when they belong to the same report.</p>
     <fieldset class="option-group model-choice"><legend>Model</legend>
       {% set settings = {} %}{% include "_model_options.html" %}
       <p class="hint">Corrections and edits of this report later use the same provider and model.</p>
@@ -68,7 +67,7 @@
       <span class="run-card__meta"><span class="badges"><span class="badge">{{ run.status_label }}</span>{% if run.localization %}<span class="badge badge-map">Map: {{ run.localization | replace('_', ' ') }}</span>{% endif %}</span>{% if run.kind not in ['localization', 'agent'] %}<span class="progress-value">{{ run.progress }}%</span>{% endif %}</span>
       <span class="run-card__foot"><small>{% if run.kind == 'localization' %}Localization test{% elif run.kind == 'agent' and run.subtitle == 'Started here' %}Free agent run{% elif run.kind == 'agent' %}Agent localization{% elif run.collection %}Collection · {{ run.report_count }} report(s){% else %}Single report{% endif %}</small><code>{{ run.run_id }}</code></span>
     </a>
-    {% set busy = run.status in ['running', 'queued'] %}
+    {% set busy = run.busy or run.status in ['running', 'queued'] %}
     <button type="button" class="delete-run quiet-danger" data-url="{{ url_for('delete_run', run_id=run.run_id) }}"
       data-title="{{ run.title }}" data-folder="{{ run.folder }}" data-reports="{{ run.report_count if run.collection else 0 }}"
       {% if busy %}disabled title="Wait until processing finishes to delete this run"{% endif %}

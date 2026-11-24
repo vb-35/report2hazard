@@ -141,6 +141,7 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.input_pdf),
                 Path(args.output_dir),
                 ChatClient.from_config(config.llm),
+                config,
             )
         except Exception as exc:
             print(str(exc), file=sys.stderr)

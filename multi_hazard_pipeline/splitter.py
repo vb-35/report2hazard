@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import json
-import os
 import re
+import shutil
 import tempfile
 import unicodedata
 from dataclasses import dataclass
@@ -12,7 +12,7 @@ from typing import Any, Iterable
 from pypdf import PdfReader, PdfWriter
 
 from .config import DEFAULT_CONFIG, PipelineConfig
-from .core import bounded_filename, normalize_text, resolve_path, restore_source_quote
+from .core import bounded_filename, normalize_text, replace_file, resolve_path, restore_source_quote
 from .errors import PipelineError
 from .llm import ChatClient
 from .schemas import event_separation_response_schema
@@ -26,20 +26,25 @@ Steiermark, or Kärnten are containers, not event reports. Internal subsections 
 Einzugsgebietes, Ereignisbeschreibung, Schäden, Sofortmaßnahmen, Fotodokumentation, and
 Niederschlagsanalyse belong to the surrounding event report. TOC occurrences are never sufficient
 evidence of an actual start: every valid start needs a heading_quote from the actual content page.
-Overview statistics, meteorological summaries, introductions, conclusions, tables of figures, and
-bibliographies are not event reports. Return verified starts, not page ranges, and identify the first page
-after the event-report collection when present. Never invent titles, events, dates, locations, or
-boundaries. Return status review_required for ambiguous structure, including two reports starting on one
-physical page. Page numbers are physical 1-based PDF pages.
+An individual report's title or cover page is its start even when the narrative begins later.
+References to other events, running headers, and figure captions are not starts. The first page of an
+excerpt or batch is not necessarily a start. Return review_required for ambiguous boundaries, including
+two reports sharing a boundary page. Page numbers are physical 1-based PDF pages.
+
+Return verified starts, not page ranges. Set collection_end only for material that follows all event
+reports and belongs to the collection as a whole, beginning on its own page. Include conclusions,
+references, images, and appendices that belong to an individual report in that report. If there is no
+verified collection-wide ending heading on the supplied pages, use null. Never invent boundaries.
 
 The input encodes outline rows as [hierarchy_level, physical_page, bookmark_title] and page_context rows
-as [physical_page, extracted_text]. toc_candidates rows are [title, printed_page, physical_page];
+as [physical_page, extracted_text]. Without structure, pages contains physical page numbers and text.
+toc_candidates rows are [title, printed_page, physical_page];
 null physical pages are unresolved. The outline and TOC describe the whole document. Page context may
 be one batch of heading-centered excerpts. Verify starts and collection_end only on supplied context
 pages. Missing context for other pages is not ambiguity: those pages are checked in other batches.
-An excerpt separator [...] marks omitted text, not source evidence. A batch with no event starts may
-return pass with an empty events list. Keep geographic containers separate from their dated events;
-do not treat each internal subsection as an event or an internal section as collection_end.
+An excerpt separator [...] marks omitted text, not source evidence. Return pass with an empty events
+list for batches that only contain material continuing an earlier report. Keep geographic containers
+separate from their dated events. Use the complete visible heading as evidence for each boundary.
 Return exactly one JSON object with these keys and no others:
 {"status":"pass","events":[{"title":"visible heading title","start_page":1,
 "heading_quote":"exact visible heading","confidence":0.99}],"collection_end":{"page":10,
@@ -63,6 +68,14 @@ class EventRange:
     end_page: int
 
 
+class SeparationReviewRequired(PipelineError):
+    """The document needs human review before it can safely be split."""
+
+    def __init__(self, warnings: list[str]):
+        self.warnings = warnings or ["Ambiguous event-report boundaries."]
+        super().__init__("event separation requires review: " + "; ".join(self.warnings))
+
+
 def extract_outline(reader: PdfReader) -> list[dict[str, Any]]:
     """Return the PDF outline as nested nodes with physical 1-based destinations."""
 
@@ -74,7 +87,8 @@ def extract_outline(reader: PdfReader) -> list[dict[str, Any]]:
                     nodes[-1]["children"] = walk(item)
                 continue
             try:
-                page = reader.get_destination_page_number(item) + 1
+                index = reader.get_destination_page_number(item)
+                page = index + 1 if index is not None and index >= 0 else None
             except Exception:
                 page = None
             nodes.append(
@@ -102,8 +116,8 @@ def parse_toc(page_texts: list[str]) -> tuple[set[int], list[dict[str, Any]]]:
     candidates: list[dict[str, Any]] = []
     active = False
     for page, text in enumerate(page_texts, start=1):
-        lines = [normalize_text(line) for line in text.splitlines() if normalize_text(line)]
-        has_heading = any(TOC_HEADING.fullmatch(line) for line in lines)
+        lines = [line for line in text.splitlines() if normalize_text(line)]
+        has_heading = any(TOC_HEADING.fullmatch(normalize_text(line)) for line in lines)
         if has_heading:
             active = True
         entries = []
@@ -183,6 +197,7 @@ def validate_separation(
     if not payload["events"] and not allow_empty:
         raise ValueError("no event-report starts were verified")
     seen: set[int] = set()
+    ambiguities = []
     for event in payload["events"]:
         if not isinstance(event, dict) or set(event) != {
             "title", "start_page", "heading_quote", "confidence"
@@ -192,12 +207,12 @@ def validate_separation(
         if isinstance(page, bool) or not isinstance(page, int) or not 1 <= page <= len(page_texts):
             raise ValueError(f"event start page is outside the PDF: {page!r}")
         if page in seen:
-            raise ValueError(f"multiple event reports start on physical page {page}")
+            ambiguities.append(f"Multiple event reports start on physical page {page}.")
         if toc_pages and page in toc_pages:
             raise ValueError(f"TOC page {page} cannot be an event-report start")
         seen.add(page)
         title = event.get("title", "")
-        if not normalize_text(title):
+        if not isinstance(title, str) or not normalize_text(title):
             raise ValueError("event title is required")
         if not _quote_on_page(title, page_texts[page - 1]):
             raise ValueError(f"event title does not occur on physical page {page}")
@@ -205,10 +220,12 @@ def validate_separation(
         if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not 0 <= confidence <= 1:
             raise ValueError("event confidence must be between 0 and 1")
         if confidence < MIN_CONFIDENCE:
-            raise ValueError(f"event start on page {page} is not reliable")
+            ambiguities.append(f"The report start on physical page {page} is uncertain.")
         quote = event.get("heading_quote", "")
-        if not normalize_text(quote) or not _quote_on_page(quote, page_texts[page - 1]):
+        if not isinstance(quote, str) or not _quote_on_page(quote, page_texts[page - 1]):
             raise ValueError(f"heading quote does not occur on physical page {page}")
+        if not _quote_on_page(title, quote):
+            raise ValueError(f"event title does not occur in the heading quote on physical page {page}")
         event["heading_quote"] = restore_source_quote(page_texts[page - 1], quote)
     boundary = payload.get("collection_end")
     if boundary is not None:
@@ -223,18 +240,24 @@ def validate_separation(
         if not 1 <= page <= len(page_texts):
             raise ValueError("collection_end page is outside the PDF")
         quote = boundary.get("heading_quote", "")
-        if not normalize_text(quote) or not _quote_on_page(quote, page_texts[page - 1]):
+        if not isinstance(quote, str) or not _quote_on_page(quote, page_texts[page - 1]):
             raise ValueError(f"collection-end quote does not occur on physical page {page}")
         boundary["heading_quote"] = restore_source_quote(page_texts[page - 1], quote)
+    if ambiguities:
+        raise SeparationReviewRequired(ambiguities)
 
 
 def construct_ranges(
     events: list[dict[str, Any]], collection_end: dict[str, Any] | None, page_count: int
 ) -> list[EventRange]:
     starts = sorted(events, key=lambda event: event["start_page"])
+    if not starts:
+        raise SeparationReviewRequired(["No event-report starts were verified."])
     if len({event["start_page"] for event in starts}) != len(starts):
-        raise PipelineError("multiple event reports start on the same physical page; review required")
+        raise SeparationReviewRequired(["Multiple event reports start on the same physical page."])
     final_end = collection_end["page"] - 1 if collection_end else page_count
+    if starts[-1]["start_page"] > final_end:
+        raise SeparationReviewRequired(["The collection ends on or before its last event start."])
     ranges = [
         EventRange(
             sequence=index,
@@ -293,15 +316,14 @@ def _candidate_payload(
     compact_outline = [
         [item["level"], item["page"], item["title"][:120]] for item in flat
     ]
-    context_pages: set[int] = set()
-    for page in pages:
-        for context_page in range(max(1, page - 1), min(len(page_texts), page + 1) + 1):
-            context_pages.add(context_page)
     titles = [node["title"] for node in flat] + [item["title"] for item in toc]
     context = []
-    for page in sorted(context_pages):
-        text = page_texts[page - 1]
-        windows = [(0, min(len(text), 600 if page in structural else 160))]
+    for page, text in enumerate(page_texts, 1):
+        # A partial outline or TOC must not hide an unlisted report's first page.
+        if page not in structural:
+            context.append([page, text])
+            continue
+        windows = [(0, min(len(text), 800))]
         offset = 0
         for line in text.splitlines(keepends=True):
             if any(_heading_matches(title, line) for title in titles):
@@ -343,19 +365,30 @@ def _candidate_batches(payload: dict[str, Any], max_chars: int) -> Iterable[dict
 
 
 def _page_batches(page_texts: list[str], max_chars: int) -> Iterable[list[dict[str, Any]]]:
+    if max_chars < 1:
+        raise PipelineError("batch_max_chars must be positive")
     start = 0
     while start < len(page_texts):
+        if len(page_texts[start]) > max_chars:
+            # A dense page can contain a boundary below the first excerpt.
+            overlap = min(max_chars // 4, 256)
+            for offset in range(0, len(page_texts[start]), max_chars - overlap):
+                end = offset + max_chars
+                yield [{"page": start + 1, "text": page_texts[start][offset:end]}]
+                if end >= len(page_texts[start]):
+                    break
+            start += 1
+            continue
         batch: list[dict[str, Any]] = []
         used = 0
         index = start
         while index < len(page_texts):
             text = page_texts[index]
             remaining = max_chars - used
-            if batch and len(text) > remaining:
+            if len(text) > remaining:
                 break
-            clipped = text[: max(1, remaining)]
-            batch.append({"page": index + 1, "text": clipped})
-            used += len(clipped)
+            batch.append({"page": index + 1, "text": text})
+            used += len(text)
             index += 1
             if used >= max_chars:
                 break
@@ -366,19 +399,26 @@ def _page_batches(page_texts: list[str], max_chars: int) -> Iterable[list[dict[s
 
 
 def _ask(client: ChatClient, payload: dict[str, Any], page_texts: list[str], toc_pages: set[int], *, allow_empty: bool) -> dict[str, Any]:
-    supplied_pages = {row[0] for row in payload["page_context"]} if "page_context" in payload else {
-        row["page"] for row in payload["pages"]
-    }
+    excerpts = (dict(payload["page_context"]) if "page_context" in payload else
+                {row["page"]: row["text"] for row in payload["pages"]})
 
     def validate(response: Any) -> None:
-        validate_separation(response, page_texts, toc_pages, allow_empty=allow_empty)
+        try:
+            validate_separation(response, page_texts, toc_pages, allow_empty=allow_empty)
+        except SeparationReviewRequired as exc:
+            response.update(status="review_required", events=[], collection_end=None,
+                            warnings=response["warnings"] + exc.warnings)
         if response["status"] != "pass":
             return
-        reported = {event["start_page"] for event in response["events"]}
+        reported = [(event["start_page"], event["heading_quote"]) for event in response["events"]]
         if response["collection_end"]:
-            reported.add(response["collection_end"]["page"])
-        if not reported <= supplied_pages:
-            raise ValueError("boundaries must be verified on supplied context pages")
+            boundary = response["collection_end"]
+            reported.append((boundary["page"], boundary["heading_quote"]))
+        for page, quote in reported:
+            if page not in excerpts:
+                raise ValueError("boundaries must be verified on supplied context pages")
+            if not any(_quote_on_page(quote, excerpt) for excerpt in excerpts[page].split("\n[...]\n")):
+                raise ValueError(f"heading quote does not occur in supplied context on physical page {page}")
 
     return client.complete_json(
         system_prompt=EVENT_SEPARATION_PROMPT,
@@ -398,34 +438,47 @@ def _detect_boundaries(
     toc_pages: set[int],
     page_texts: list[str],
 ) -> dict[str, Any]:
-    if outline or toc:
-        candidate = _candidate_payload(outline, toc, page_texts)
-        payloads = _candidate_batches(candidate, config.batch_max_chars)
-        if not candidate["page_context"]:
-            payloads = ({"pages": batch} for batch in _page_batches(page_texts, config.batch_max_chars))
-    else:
+    candidate = _candidate_payload(outline, toc, page_texts) if outline or toc else None
+    payloads = None
+    if candidate and candidate["candidate_pages"]:
+        try:
+            payloads = list(_candidate_batches(candidate, config.batch_max_chars))
+        except PipelineError:
+            # An oversized outline shouldn't prevent a scan of the source pages.
+            pass
+    if payloads is None:
         payloads = ({"pages": batch} for batch in _page_batches(page_texts, config.batch_max_chars))
     responses = [_ask(client, payload, page_texts, toc_pages, allow_empty=True)
                  for payload in payloads]
+    warnings = [warning for response in responses for warning in response["warnings"]]
     if any(response["status"] == "review_required" for response in responses):
-        return {"status": "review_required", "events": [], "collection_end": None, "warnings": [
-            warning for response in responses for warning in response["warnings"]
-        ]}
+        return {"status": "review_required", "events": [], "collection_end": None, "warnings": warnings}
     by_page: dict[int, dict[str, Any]] = {}
     for response in responses:
         for event in response["events"]:
             current = by_page.get(event["start_page"])
-            if current is not None and _heading_key(current["title"]) != _heading_key(event["title"]):
+            if current is not None and not (
+                    _heading_matches(current["heading_quote"], event["heading_quote"])
+                    or _heading_matches(event["heading_quote"], current["heading_quote"])):
                 return {"status": "review_required", "events": [], "collection_end": None,
                         "warnings": [f"conflicting event starts on physical page {event['start_page']}"]}
             if current is None or event["confidence"] > current["confidence"]:
                 by_page[event["start_page"]] = event
+    if not by_page:
+        return {"status": "review_required", "events": [], "collection_end": None,
+                "warnings": warnings + ["No event-report starts were verified."]}
     boundaries = [response["collection_end"] for response in responses if response["collection_end"]]
+    if any(boundary["page"] in by_page for boundary in boundaries):
+        return {"status": "review_required", "events": [], "collection_end": None,
+                "warnings": ["A page was reported as both an event start and the end of the collection."]}
+    # A later verified start disproves an earlier batch's proposed collection end.
+    last_start = max(by_page)
+    boundaries = [boundary for boundary in boundaries if boundary["page"] > last_start]
     result = {
         "status": "pass",
-        "events": list(by_page.values()),
+        "events": [by_page[page] for page in sorted(by_page)],
         "collection_end": min(boundaries, key=lambda item: item["page"]) if boundaries else None,
-        "warnings": [warning for response in responses for warning in response["warnings"]],
+        "warnings": warnings,
     }
     validate_separation(result, page_texts, toc_pages)
     return result
@@ -437,7 +490,10 @@ def _write_ranges(input_pdf: Path, output_dir: Path, ranges: list[EventRange]) -
     output_dir.mkdir(parents=True, exist_ok=True)
     reader = PdfReader(str(input_pdf))
     outputs = [output_dir / safe_event_filename(event, len(reader.pages)) for event in ranges]
+    if any(output.is_symlink() for output in outputs):
+        raise PipelineError("a split PDF destination is a symbolic link")
     temporary: list[Path] = []
+    backups: dict[Path, Path] = {}
     committed: list[Path] = []
     try:
         for output, event in zip(outputs, ranges, strict=True):
@@ -452,15 +508,32 @@ def _write_ranges(input_pdf: Path, output_dir: Path, ranges: list[EventRange]) -
             with handle:
                 writer.write(handle)
         for temp_path, output in zip(temporary, outputs, strict=True):
-            os.replace(temp_path, output)
+            if output.exists():
+                backup = temp_path.with_suffix(".bak")
+                backups[output] = backup
+                shutil.copy2(output, backup)
+            replace_file(temp_path, output)
             committed.append(output)
         return outputs
     except Exception as exc:
+        rollback_errors = []
+        for path in reversed(committed):
+            # Keep the backup on disk if a persistent filesystem error prevents restoration.
+            backup = backups.pop(path, None)
+            try:
+                if backup:
+                    replace_file(backup, path)
+                else:
+                    path.unlink(missing_ok=True)
+            except OSError as error:
+                rollback_errors.append(str(error))
+        details = f"; rollback incomplete: {', '.join(rollback_errors)}" if rollback_errors else ""
+        raise PipelineError(f"could not write split event PDFs: {exc}{details}") from exc
+    finally:
         for path in temporary:
             path.unlink(missing_ok=True)
-        for path in committed:
-            path.unlink(missing_ok=True)
-        raise PipelineError(f"could not write split event PDFs: {exc}") from exc
+        for backup in backups.values():
+            backup.unlink(missing_ok=True)
 
 
 def split_event_reports(
@@ -483,12 +556,15 @@ def split_event_reports(
         raise
     except Exception as exc:
         raise PipelineError(f"could not inspect input PDF: {exc}") from exc
+    if not any(text.strip() for text in page_texts):
+        raise SeparationReviewRequired([
+            "No searchable text was found. Use a PDF with searchable text or upload the reports separately."
+        ])
     toc_pages, toc_candidates = parse_toc(page_texts)
     toc = resolve_toc_candidates(toc_candidates, page_texts, toc_pages)
     result = _detect_boundaries(client, config, outline, toc, toc_pages, page_texts)
     if result["status"] != "pass":
-        warning = "; ".join(result["warnings"]) or "ambiguous event-report boundaries"
-        raise PipelineError(f"event separation requires review: {warning}")
+        raise SeparationReviewRequired(result["warnings"])
     try:
         validate_separation(result, page_texts, toc_pages)
     except ValueError as exc:

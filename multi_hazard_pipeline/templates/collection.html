@@ -7,15 +7,16 @@
 <a class="back-to-runs" href="{{ url_for('index') }}"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M19 12H5m6-6-6 6 6 6"/></svg>All runs</a>
 <p class="eyebrow">MULTI-REPORT COLLECTION</p>
 <h1>{{ collection.title }}</h1>
+{% if collection.source_url %}<a class="button secondary" href="{{ collection.source_url }}">Open source PDF</a>{% endif %}
 <section class="panel status state-{{ collection.status }}" id="collection-status" aria-live="polite">
   <p><span class="badge" id="status-name">{{ collection.status_label }}</span> <span id="activity">{{ collection.activity }}</span></p>
   <progress id="progress" max="100" value="{{ collection.progress }}">{{ collection.progress }}%</progress> <span id="progress-text">{{ collection.progress }}% overall</span>
   <p class="hint" id="progress-detail">{{ collection.progress_detail }}</p>
   <ol id="stage-states" class="stage-states" aria-label="Collection stages">
-    {% for stage in collection.stages %}<li class="stage-{{ 'running' if stage.status == 'awaiting' else stage.status }}">{{ stage.label }} · {{ stage.status }}</li>{% endfor %}
+    {% for stage in collection.stages %}<li class="stage-{{ 'running' if stage.status == 'awaiting' else stage.status }}">{{ stage.label }} · {{ stage.status | replace('_', ' ') }}</li>{% endfor %}
   </ol>
   <p id="connection-status" class="warning" role="status" hidden></p>
-  <details id="diagnostics" {% if collection.status == 'failed' %}open{% endif %}><summary>Warnings and errors <span id="diagnostic-count">({{ collection.warnings | length + collection.errors | length }})</span></summary><div id="diagnostic-items">
+  <details id="diagnostics" {% if collection.status in ['failed', 'separation_review_required'] %}open{% endif %}><summary>Warnings and errors <span id="diagnostic-count">({{ collection.warnings | length + collection.errors | length }})</span></summary><div id="diagnostic-items">
     {% for item in collection.warnings %}<p>Warning: {{ item.message if item is mapping else item }}</p>{% endfor %}
     {% for item in collection.errors %}<p>Pipeline failure{% if item.stage %} / {{ item.stage }}{% endif %}: {{ item.message }}</p>{% endfor %}
   </div></details>
@@ -28,11 +29,11 @@
     <thead><tr><th scope="col">#</th><th scope="col">Report</th><th scope="col">Status</th><th scope="col">Current stage</th><th scope="col">Progress</th></tr></thead>
     <tbody>
     {% for report in collection.reports %}
-      <tr class="state-{{ report.status }}"><td>{{ report.index }}</td><td><a href="{{ report.url }}">{{ report.filename }}</a></td><td>{{ report.status }}</td><td>{{ (report.current_stage or '') | replace('_', ' ') }}</td><td>{{ report.progress }}%</td></tr>
+      <tr class="state-{{ report.status }}"><td>{{ report.index }}</td><td>{% if report.url %}<a href="{{ report.url }}">{{ report.filename }}</a>{% else %}{{ report.filename }}{% endif %}</td><td>{{ report.status_label }}</td><td>{{ (report.current_stage or '') | replace('_', ' ') }}</td><td>{{ report.progress }}%</td></tr>
     {% endfor %}
     </tbody>
   </table>
-  <p id="reports-empty" class="hint" {% if collection.reports %}hidden{% endif %}>Reports will appear here once the PDF has been separated.</p>
+  <p id="reports-empty" class="hint" {% if collection.reports %}hidden{% endif %}>{{ collection.empty_message }}</p>
 </section>
 </div>
 <script id="collection-data" type="application/json">{{ collection | tojson }}</script>

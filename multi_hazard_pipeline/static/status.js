@@ -59,6 +59,8 @@
     // Runs waiting for the single worker keep status "running" with stage "queued".
     const status = m.status === 'running' && m.current_stage === 'queued' ? 'queued' : m.status;
     $('#status-name').textContent = labels[status] || status;
+    const retry = $('#retry-report');
+    if (retry) retry.hidden = status !== 'failed';
     $('#current-stage').textContent = (m.current_stage || '').replaceAll('_', ' ');
     $('#correction-round').textContent = `${m.correction_rounds || 0} / ${m.max_correction_rounds ?? 'Unknown'}`;
     const stages = ['preparation', 'extraction', 'translation', 'segmentation', 'categorization', 'candidate_report', 'self_evaluation', 'human_review', 'final_export'];

@@ -117,6 +117,77 @@ class SplitterContextTests(unittest.TestCase):
             splitter._ask(WrongPageClient(), {"page_context": [[1, "Introduction"]]},
                           ["Introduction", "4.1 Creek"], set(), allow_empty=True)
 
+    def test_response_cannot_quote_text_omitted_from_supplied_page(self):
+        class OmittedHeadingClient:
+            def complete_json(self, **kwargs):
+                result = answer([event("4.1 Creek", 1)])
+                kwargs["validate"](result)
+                return result
+
+        with self.assertRaisesRegex(ValueError, "does not occur in supplied context"):
+            splitter._ask(OmittedHeadingClient(), {"page_context": [[1, "Introduction"]]},
+                          ["Introduction\n4.1 Creek"], set(), allow_empty=True)
+
+    def test_partial_outline_cannot_hide_a_later_unlisted_report(self):
+        texts = ["4.1 First Creek", "Details"] + ["Continuation"] * 4 + ["4.2 Second Creek"]
+        outline = [{"title": texts[0], "page": 1, "children": []}]
+        events = [event(texts[0], 1), event(texts[-1], len(texts))]
+        result = splitter._detect_boundaries(ContextClient(events), DEFAULT_CONFIG,
+                                             outline, [], set(), texts)
+        self.assertEqual(result["events"], events)
+
+    def test_toc_recognizes_space_separated_printed_page(self):
+        pages, toc = splitter.parse_toc(["Contents\n4.1 Creek    55", "4.1 Creek"])
+        self.assertEqual(pages, {1})
+        self.assertEqual(toc, [{"title": "4.1 Creek", "printed_page": 55, "toc_page": 1}])
+
+    def test_later_verified_start_disproves_an_earlier_collection_end(self):
+        texts = ["First event", "References", "Second event", "Second event body", "Collection summary"]
+        events = [event(texts[0], 1), event(texts[2], 3)]
+        outline = [{"title": texts[0], "page": 1, "children": []}]
+
+        class BoundaryClient(ContextClient):
+            def complete_json(self, **kwargs):
+                context = dict(kwargs["user_payload"]["page_context"])
+                for page in (2, 5):
+                    if page in context:
+                        self.boundary = {"page": page, "heading_quote": texts[page - 1]}
+                result = super().complete_json(**kwargs)
+                self.boundary = None
+                return result
+
+        client = BoundaryClient(events)
+        result = splitter._detect_boundaries(client,
+                                             replace(DEFAULT_CONFIG, batch_max_chars=220),
+                                             outline, [], set(), texts)
+        self.assertEqual(result["collection_end"]["page"], 5)
+        self.assertGreater(len(client.payloads), 1)
+        self.assertEqual([(r.start_page, r.end_page) for r in splitter.construct_ranges(
+            result["events"], result["collection_end"], len(texts))], [(1, 2), (3, 4)])
+
+    def test_shared_boundary_page_requires_review(self):
+        texts = ["First event\nSecond event"]
+        result = splitter._ask(ContextClient([event("First event", 1), event("Second event", 1)]),
+                               {"page_context": [[1, texts[0]]]}, texts, set(), allow_empty=True)
+        self.assertEqual(result["status"], "review_required")
+        self.assertEqual(result["events"], [])
+
+    def test_flat_scan_supplies_text_at_end_of_an_oversized_page(self):
+        texts = ["Earlier material. " * 90 + "\nLate-heading creek report", "Continued"]
+        events = [event("Late-heading creek report", 1)]
+
+        class FlatClient:
+            def complete_json(self, **kwargs):
+                rows = kwargs["user_payload"]["pages"]
+                result = answer([item for item in events if any(
+                    item["start_page"] == row["page"] and item["heading_quote"] in row["text"] for row in rows)])
+                kwargs["validate"](result)
+                return result
+
+        config = replace(DEFAULT_CONFIG, batch_max_chars=256)
+        result = splitter._detect_boundaries(FlatClient(), config, [], [], set(), texts)
+        self.assertEqual(result["events"], events)
+
     def test_review_required_is_not_overridden_by_other_batches(self):
         texts, toc, events = self.collection()
 
@@ -153,6 +224,11 @@ class SplitterContextTests(unittest.TestCase):
         invalid = event("4.1 Creek", 1) | {"heading_quote": "Invented heading"}
         with self.assertRaisesRegex(ValueError, "heading quote"):
             splitter.validate_separation(answer([invalid]), ["4.1 Creek\nFlood"], set())
+
+    def test_unrelated_quote_does_not_verify_event_title(self):
+        invalid = event("4.1 Creek", 1) | {"heading_quote": "Internal subsection"}
+        with self.assertRaisesRegex(ValueError, "event title does not occur in the heading quote"):
+            splitter.validate_separation(answer([invalid]), ["4.1 Creek\nInternal subsection"], set())
 
 
 if __name__ == "__main__":

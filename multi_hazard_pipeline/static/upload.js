@@ -25,10 +25,10 @@ form.addEventListener('submit', event => {
     message.textContent = 'Choose report files or enter a folder, using just one of these options.';
     return;
   }
-  if (mode === 'multi' && files.length && (files.length !== 1 || !files[0].name.toLowerCase().endsWith('.pdf'))) {
+  if (mode === 'multi' && files.length === 1 && !files[0].name.toLowerCase().endsWith('.pdf')) {
     event.preventDefault();
     message.classList.add('error');
-    message.textContent = 'A multi-report collection must be exactly one PDF file.';
+    message.textContent = 'Choose exactly one PDF to split, or select multiple individual report files.';
     return;
   }
   if (files.reduce((total, file) => total + file.size, 0) >= 100 * 1024 * 1024) {

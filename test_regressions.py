@@ -379,6 +379,22 @@ def check_long_paths(root):
                 splitter._write_ranges(source, output / "failed", ranges)
         assert not list((resolved / "failed").iterdir())
 
+        # A failed split must preserve PDFs written by a previous successful split.
+        outputs[0].write_bytes(outputs[0].read_bytes() + b"\n% prior split\n")
+        originals = [path.read_bytes() for path in outputs]
+        replace_pdf = splitter.replace_file
+
+        def fail_second_pdf(pending, destination):
+            if destination == outputs[1]:
+                raise OSError("disk full")
+            return replace_pdf(pending, destination)
+
+        with patch.object(splitter, "replace_file", side_effect=fail_second_pdf):
+            with TestCase().assertRaises(PipelineError):
+                splitter._write_ranges(source, output, ranges)
+        assert [path.read_bytes() for path in outputs] == originals
+        assert not list(resolved.glob(".split-*"))
+
         class CollectionClient(SmokeClient):
             def complete_json(self, **kwargs):
                 if kwargs["response_schema"]["name"] != "event_report_separation":
@@ -409,8 +425,14 @@ def check_long_paths(root):
         assert response.status_code == 400 and b"exactly one PDF" in response.data
         real_replace = os.replace
         blocked_parent_updates = []
+        blocked_split_updates = []
 
         def transient_collection_lock(source_path, destination):
+            if Path(destination).suffix == ".pdf" and not blocked_split_updates:
+                blocked_split_updates.append(str(destination))
+                error = PermissionError("Windows temporarily denied the split PDF replacement")
+                error.winerror = 32
+                raise error
             if Path(destination).name == "manifest.json":
                 pending = read_json(Path(source_path))
                 if pending.get("status") == "split" and not blocked_parent_updates:
@@ -425,6 +447,7 @@ def check_long_paths(root):
               patch.object(core.time, "sleep"), source.open("rb") as handle):
             response = client.post("/runs", data={"files": (handle, "Annual Collection " * 25 + ".pdf"), "report_mode": "multi"})
         assert len(blocked_parent_updates) == 1
+        assert len(blocked_split_updates) == 1
         assert response.status_code == 303
         run_id = response.headers["Location"].rsplit("/", 1)[-1]
         artifact_root = resolve_path(artifact_root)

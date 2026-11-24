@@ -213,6 +213,8 @@ def create_run(
     run_id: str | None = None,
     input_paths: list[Path] | None = None,
     doc_id: str | None = None,
+    parent_run_id: str | None = None,
+    report_mode: str | None = None,
 ) -> dict[str, Any]:
     input_path = resolve_path(input_dir)
     selected = [resolve_path(path) for path in input_paths] if input_paths is not None else discover_inputs(input_path)
@@ -231,7 +233,20 @@ def create_run(
         artifact_dir=artifact_dir,
         config=config,
     )
-    save_manifest(artifact_dir, manifest)
+    if report_mode is not None:
+        manifest["report_mode"] = report_mode
+        if report_mode == "multi":
+            manifest["stages"] = {"preparation": "pending"}
+    if parent_run_id is not None:
+        manifest["parent_run_id"] = parent_run_id
+    if report_mode is not None or parent_run_id is not None:
+        manifest["worker"] = worker_marker()
+    try:
+        save_manifest(artifact_dir, manifest)
+    except OSError:
+        if not any(artifact_dir.iterdir()):
+            artifact_dir.rmdir()
+        raise
     return manifest
 
 
@@ -444,7 +459,7 @@ def execute_run(
     config = recorded_language_config(config, manifest)
     manifest["status"] = "running"
     manifest["worker"] = worker_marker()  # lets a restarted interface recognise this run as interrupted
-    input_paths = [Path(item["path"]) for item in manifest["inputs"]]
+    input_paths = [resolve_path(item["path"]) for item in manifest["inputs"]]
     active_stage = "extraction"
     try:
         set_stage(run_dir, manifest, active_stage, progress=10)

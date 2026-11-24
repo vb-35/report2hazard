@@ -7,6 +7,7 @@ import re
 import shutil
 import traceback
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
@@ -22,7 +23,7 @@ from .human_review import apply_candidate_edits, approve_run, reject_run, reques
 from .llm import ChatClient
 from .pipeline import create_run, execute_run, invalidate_results, new_run_id, save_manifest, utc_now
 from .agents.source_agent import discover_inputs
-from .splitter import split_event_reports
+from .splitter import SeparationReviewRequired, split_event_reports
 from .provided_localization import is_provided
 from .workspace import timing_statistics, workspace_data
 
@@ -39,9 +40,14 @@ STATUS_LABELS = {
     "approved": "Approved",
     "split": "Reports separated",
     "completed": "Completed",
+    "completed_with_errors": "Completed with errors",
+    "separation_review_required": "Separation needs review",
+    "missing": "Unavailable",
 }
 REPORT_MODES = {"single", "multi"}
 REVIEWABLE = {"awaiting_human_review", "revision_required"}
+PROCESSING = {"running", "queued"}
+COLLECTION_PREPARATION_PROGRESS = 5
 # Folders where the interface keeps its own copies of uploaded and separated reports.
 INPUT_COPY_DIRS = (".uploads", ".splits")
 
@@ -55,7 +61,7 @@ def _uploaded_report_id(paths: list[Path]) -> str:
 
 def _run_dir(app: Flask, run_id: str) -> Path:
     root = Path(app.config["ARTIFACT_ROOT"])
-    candidate = (root / run_id).resolve()
+    candidate = resolve_path(root / run_id)
     if not run_id or Path(run_id).name != run_id or candidate.parent != root:
         abort(404)
     if not (candidate / "manifest.json").is_file():
@@ -148,6 +154,16 @@ def _recover_interrupted(root: Path) -> list[str]:
     """
     from .localization_web import BUSY
 
+    # Older collections recorded the worker only on the parent until a child started.
+    legacy_workers = {}
+    for path in root.glob("*/manifest.json"):
+        try:
+            parent = read_json(path)
+            for child in parent.get("child_runs") or []:
+                legacy_workers[child["run_id"]] = parent.get("worker")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+
     recovered = []
     for path in sorted(root.glob("*/manifest.json")):
         run_dir = path.parent
@@ -156,14 +172,18 @@ def _recover_interrupted(root: Path) -> list[str]:
                 manifest = read_json(path)
                 changed = False
                 launched_agent = (manifest.get("agent") or {}).get("launched")
-                if (manifest.get("status") in {"running", "queued"} | ({"stopping"} if launched_agent else set())
-                        and worker_alive(manifest.get("worker")) is False):
+                worker = manifest.get("worker")
+                if worker is None and _display_status(manifest) == "queued":
+                    worker = legacy_workers.get(run_dir.name)
+                if (manifest.get("status") in PROCESSING | ({"stopping"} if launched_agent else set())
+                        and worker_alive(worker) is False):
                     if launched_agent:
                         # The agent process may still be working, but nothing records or reports it any more.
                         manifest.update(activity="Interrupted: the interface stopped while the agent was running",
                                         error=INTERRUPTED + "; start a new agent run", finished_at=utc_now())
-                    stage = manifest.get("current_stage") or "pipeline"
+                    stage = "preparation" if _is_collection(manifest) else manifest.get("current_stage") or "pipeline"
                     manifest["status"] = "failed"
+                    manifest["current_stage"] = stage
                     if manifest.get("stages", {}).get(stage) in {"running", "queued", "pending"}:
                         manifest["stages"][stage] = "failed"
                     manifest.setdefault("errors", []).append(
@@ -206,14 +226,17 @@ def _title(manifest: dict[str, Any]) -> str:
 def _collection_data(root: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     """Summarize a multi-report collection from its live child run manifests."""
     reports = []
+    localizing = False
     for index, child in enumerate(manifest.get("child_runs") or [], 1):
         child_dir = root / child["run_id"]
         try:
             child_manifest = read_json(child_dir / "manifest.json")
         except (OSError, ValueError):
             child_manifest = {}
+        localizing |= (child_manifest.get("localization") or {}).get("status") in PROCESSING
+        status = _display_status(child_manifest) if child_manifest else "missing"
         model_requests = 0
-        if child_manifest.get("status") == "running":
+        if status == "running":
             try:
                 active_stage = next(
                     (stage for stage in timing_statistics(child_dir, child_manifest)["stages"]
@@ -228,15 +251,19 @@ def _collection_data(root: Path, manifest: dict[str, Any]) -> dict[str, Any]:
             "index": index,
             "run_id": child["run_id"],
             "filename": child["filename"],
-            "status": _display_status(child_manifest),
+            "status": status,
+            "status_label": STATUS_LABELS.get(status, status),
             "current_stage": child_manifest.get("current_stage"),
-            "progress": child_manifest.get("progress") or 0,
+            "progress": 100 if status == "rejected" else child_manifest.get("progress") or 0,
             "model_requests": model_requests,
-            "url": url_for("run_detail", run_id=child["run_id"]),
+            "url": url_for("run_detail", run_id=child["run_id"]) if child_manifest else None,
         })
     statuses = {report["status"] for report in reports}
-    processing = statuses & {"running", "queued"}
+    processing = statuses & PROCESSING
+    failed = sum(report["status"] in {"failed", "missing"} for report in reports)
     parent = _display_status(manifest)
+    inputs = manifest.get("inputs", [])
+    combined_pdf = len(inputs) == 1 and Path(inputs[0]["filename"]).suffix.lower() == ".pdf"
     active = next((report for report in reports if report["status"] == "running"), None)
     if parent != "split" or not reports:
         status = parent
@@ -246,15 +273,19 @@ def _collection_data(root: Path, manifest: dict[str, Any]) -> dict[str, Any]:
         status = "queued"
     elif statuses & REVIEWABLE:
         status = "awaiting_human_review"
+    elif failed:
+        status = "failed" if failed == len(reports) else "completed_with_errors"
     elif statuses == {"approved"}:
         status = "approved"
+    elif statuses == {"rejected"}:
+        status = "rejected"
     else:
         status = "completed"
     preparation = manifest.get("stages", {}).get("preparation", "pending")
     if status == "queued" and not reports:
         activity = "Waiting for another task to finish"
     elif preparation == "running":
-        activity = "Separating the PDF into individual reports"
+        activity = "Separating the PDF into individual reports" if combined_pdf else "Preparing individual report files"
     elif active:
         stage = (active["current_stage"] or "").replace("_", " ")
         requests = active["model_requests"]
@@ -266,35 +297,58 @@ def _collection_data(root: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     elif reports:
         done = sum(report["status"] in {"approved", "rejected"} for report in reports)
         activity = f"{done} of {len(reports)} report(s) reviewed"
+    elif status == "separation_review_required":
+        activity = "Check the source PDF for the report boundaries"
     else:
         activity = (manifest.get("current_stage") or "").replace("_", " ")
+    if failed:
+        activity += f" · {failed} failed or unavailable"
     if reports:
-        extraction = "running" if processing else "failed" if statuses == {"failed"} else "completed"
+        if active:
+            extraction = "running"
+        elif processing:
+            extraction = "pending" if statuses == {"queued"} else "queued"
+        elif failed:
+            extraction = "failed" if failed == len(reports) else "completed_with_errors"
+        else:
+            extraction = "completed"
         review = ("awaiting" if statuses & REVIEWABLE else "completed"
-                  if not processing and statuses <= {"approved", "rejected", "failed"} else "pending")
+                  if not processing and statuses & {"approved", "rejected"} else "pending")
     else:
         extraction = review = "pending"
+    if parent == "separation_review_required":
+        empty_message = "Upload the individual report files to process them separately."
+    elif parent in PROCESSING:
+        empty_message = "Reports will appear here after preparation."
+    else:
+        empty_message = "No report runs were created."
     return {
         "run_id": manifest.get("run_id"),
         "title": _title(manifest),
         "status": status,
         "status_label": STATUS_LABELS.get(status, status),
+        "busy": parent in PROCESSING or bool(processing) or localizing,
         "activity": activity,
-        "progress": round(sum(report["progress"] for report in reports) / len(reports))
+        "progress": max(COLLECTION_PREPARATION_PROGRESS,
+                        round(sum(report["progress"] for report in reports) / len(reports)))
         if reports else manifest.get("progress") or 0,
         "progress_detail": (
             f"Stage-based overall progress averaged across {len(reports)} reports; "
             "it advances when a report changes stage."
-            if reports else "Preparation progress; report-level progress appears after separation."
+            if reports else "Preparation progress"
         ),
+        "empty_message": empty_message,
         "stages": [
-            {"name": "preparation", "label": "Report separation", "status": preparation},
+            {"name": "preparation", "label": "Report separation" if combined_pdf else "Report preparation",
+             "status": preparation},
             {"name": "extraction", "label": "Report extraction", "status": extraction},
             {"name": "human_review", "label": "Human review", "status": review},
         ],
         "reports": reports,
         "warnings": manifest.get("warnings", []),
         "errors": manifest.get("errors", []),
+        "source_url": (url_for("source_file", run_id=manifest["run_id"], document_id=0)
+                       if combined_pdf else None),
     }
 
 
@@ -307,9 +361,10 @@ def _list_runs(root: Path) -> list[dict[str, Any]]:
             continue
     # Reports separated from a collection are listed inside their collection.
     children = {child["run_id"] for manifest in manifests for child in manifest.get("child_runs") or []}
+    parents = {manifest.get("run_id") for manifest in manifests if _is_collection(manifest)}
     runs = []
     for manifest in manifests:
-        if manifest.get("run_id") in children or manifest.get("parent_run_id"):
+        if manifest.get("run_id") in children or manifest.get("parent_run_id") in parents:
             continue
         if _is_collection(manifest):
             summary = _collection_data(root, manifest)
@@ -396,7 +451,9 @@ def _remove_folder(path: Path) -> None:
 
 def _delete_run(root: Path, run_dir: Path) -> None:
     """Permanently delete a run, its separated reports, and the input copies no other run uses."""
-    with run_lock(run_dir):
+    from .localization_web import BUSY
+
+    with run_lock(run_dir), ExitStack() as child_locks:
         manifests = {}
         for manifest_path in root.glob("*/manifest.json"):
             try:
@@ -404,12 +461,27 @@ def _delete_run(root: Path, run_dir: Path) -> None:
             except (OSError, ValueError):
                 continue
         manifest = manifests[run_dir.name]
-        if any(run_dir.name == child["run_id"] for other in manifests.values() for child in other.get("child_runs") or []):
+        if (manifest.get("parent_run_id") in manifests
+                or any(run_dir.name == child["run_id"] for other in manifests.values()
+                       for child in other.get("child_runs") or [])):
             raise PipelineError("This report belongs to a collection; delete the whole collection instead.")
-        doomed = [run_dir.name] + [child["run_id"] for child in manifest.get("child_runs") or []
-                                   if child["run_id"] in manifests]
-        if any(manifests[run_id].get("status") in {"running", "queued"}
-               or (manifests[run_id].get("localization") or {}).get("status") in {"running", "queued"}
+        children = {child["run_id"] for child in manifest.get("child_runs") or []}
+        children.update(run_id for run_id, child in manifests.items() if child.get("parent_run_id") == run_dir.name)
+        children.discard(run_dir.name)
+        children = sorted(child for child in children if Path(child).name == child
+                          and resolve_path(root / child) == root / child)
+        for child_id in children:
+            child_dir = root / child_id
+            child_locks.enter_context(run_lock(child_dir))
+            try:
+                manifests[child_id] = read_json(child_dir / "manifest.json")
+            except FileNotFoundError:
+                manifests[child_id] = {}
+            except ValueError as exc:
+                raise PipelineError(f"The saved run record for {child_id} is unreadable.") from exc
+        doomed = [run_dir.name, *children]
+        if any(manifests[run_id].get("status") in PROCESSING
+               or (manifests[run_id].get("localization") or {}).get("status") in BUSY
                for run_id in doomed):
             raise PipelineError("This run is still processing. Wait until it finishes before deleting it.")
         copies = {_input_copy_dir(root, item.get("path", ""))
@@ -441,46 +513,62 @@ def _collection_position(root: Path, manifest: dict[str, Any]) -> dict[str, Any]
             "title": _title(parent),
             "index": index + 1,
             "count": len(children),
-            "previous": children[index - 1] if index > 0 else None,
-            "next": children[index + 1] if index + 1 < len(children) else None,
+            "previous": next((child for child in reversed(children[:index])
+                              if (root / child / "manifest.json").is_file()), None),
+            "next": next((child for child in children[index + 1:]
+                          if (root / child / "manifest.json").is_file()), None),
         }
     return None
 
 
 def _prepare_collection(run_dir: Path, config: PipelineConfig) -> None:
-    """Separate a multi-report PDF, then extract every report as its own run on the same worker."""
+    """Prepare one run per report and process them on the same worker."""
     manifest = read_json(run_dir / "manifest.json")
-    source = Path(manifest["inputs"][0]["path"])
-    manifest["current_stage"] = "preparation"
-    manifest["stages"]["preparation"] = "running"
-    manifest["progress"] = 5
-    save_manifest(run_dir, manifest)
-    split_paths = split_event_reports(
-        source, run_dir.parent / ".splits" / manifest["run_id"],
-        ChatClient.from_config(config.llm), config,
-    )
-    if not split_paths:
-        raise PipelineError("PDF preparation produced no event reports")
-    if split_paths == [resolve_path(source)]:
-        manifest["warnings"].append({"stage": "preparation", "message": "Only one event report was detected in this PDF."})
-    manifest["child_runs"] = []
-    for path in split_paths:
-        child = create_run(
-            path.parent, run_dir.parent, config,
-            input_paths=[path], doc_id=_uploaded_report_id([path]),
-        )
-        child["parent_run_id"] = manifest["run_id"]
-        save_manifest(Path(child["artifact_dir"]), child)
-        manifest["child_runs"].append({"run_id": child["run_id"], "filename": path.name})
+    root, parent_id = run_dir.parent, manifest["run_id"]
+    sources = [resolve_path(item["path"]) for item in manifest["inputs"]]
+    with run_lock(run_dir):
+        manifest.update(current_stage="preparation", progress=COLLECTION_PREPARATION_PROGRESS)
+        manifest["stages"]["preparation"] = "running"
         save_manifest(run_dir, manifest)
-    # Every report is queued before preparation completes, so extraction shows as running at once.
-    manifest["stages"]["preparation"] = "completed"
-    manifest["status"] = "split"
-    manifest["current_stage"] = "extraction"
-    manifest["progress"] = 100
-    save_manifest(run_dir, manifest)
+    paths = sources
+    if len(sources) == 1:
+        try:
+            paths = split_event_reports(sources[0], root / ".splits" / parent_id,
+                                        ChatClient.from_config(config.llm), config)
+        except SeparationReviewRequired as exc:
+            manifest["status"] = "separation_review_required"
+            manifest["stages"]["preparation"] = "awaiting"
+            manifest["warnings"].extend({"stage": "preparation", "message": warning}
+                                        for warning in exc.warnings)
+            with run_lock(run_dir):
+                save_manifest(run_dir, manifest)
+            return
+        if len(paths) == 1:
+            manifest["warnings"].append(
+                {"stage": "preparation", "message": "Only one event report was detected in this PDF."})
+    if not paths:
+        raise PipelineError("Preparation produced no event reports")
+    manifest["child_runs"] = []
+    try:
+        for path in paths:
+            child = create_run(path.parent, root, config, input_paths=[path],
+                               doc_id=_uploaded_report_id([path]), parent_run_id=parent_id)
+            manifest["child_runs"].append({"run_id": child["run_id"], "filename": path.name})
+        # Publish the complete list only after every child manifest exists.
+        manifest.update(status="split", current_stage="extraction", progress=100)
+        manifest["stages"]["preparation"] = "completed"
+        with run_lock(run_dir):
+            save_manifest(run_dir, manifest)
+    except Exception as exc:
+        for child in manifest["child_runs"]:
+            _record_worker_failure(root / child["run_id"], "preparation", exc)
+        raise
     for child in manifest["child_runs"]:
-        execute_run(run_dir.parent / child["run_id"], config)
+        child_dir = root / child["run_id"]
+        try:
+            execute_run(child_dir, config)
+        except Exception as exc:
+            _record_worker_failure(child_dir, "pipeline", exc)
 
 
 def create_app(
@@ -545,11 +633,12 @@ def create_app(
             else:
                 source_dir = resolve_path(input_dir)
                 selected = discover_inputs(source_dir)
-            if report_mode == "multi" and (len(selected) != 1 or selected[0].suffix.lower() != ".pdf"):
-                raise PipelineError("A multi-report collection must be exactly one PDF file.")
+            if report_mode == "multi" and len(selected) == 1 and selected[0].suffix.lower() != ".pdf":
+                raise PipelineError("Choose exactly one PDF to split, or select multiple individual report files.")
             manifest = create_run(
                 source_dir, root, run_config, input_paths=selected,
                 doc_id=_uploaded_report_id(selected) if uploads else None,
+                report_mode=report_mode,
             )
         except (OSError, PipelineError) as exc:
             # A refused upload must not leave its copied files behind.
@@ -557,15 +646,13 @@ def create_app(
                 shutil.rmtree(upload_dir, ignore_errors=True)
             return index_error(str(exc))
         run_dir = Path(manifest["artifact_dir"])
-        manifest["report_mode"] = report_mode
-        if report_mode == "multi":
-            # A collection only separates reports; each report gets its own child run.
-            manifest["stages"] = {"preparation": "pending"}
-            save_manifest(run_dir, manifest)
-            _submit(app, "preparation", run_dir, _prepare_collection, run_dir, run_config)
-        else:
-            save_manifest(run_dir, manifest)
-            _submit(app, "pipeline", run_dir, execute_run, run_dir, config)
+        try:
+            if report_mode == "multi":
+                _submit(app, "preparation", run_dir, _prepare_collection, run_dir, run_config)
+            else:
+                _submit(app, "pipeline", run_dir, execute_run, run_dir, run_config)
+        except PipelineError as exc:
+            return index_error(str(exc), 503)
         return redirect(url_for("run_detail", run_id=manifest["run_id"]), code=303)
 
     @app.get("/runs/<run_id>")
@@ -739,6 +826,26 @@ def create_app(
                                "Close any program using them and try again.", 500)
         return redirect(url_for("index", deleted=title), code=303)
 
+    @app.post("/runs/<run_id>/retry")
+    def retry_report(run_id: str):
+        run_dir = _run_dir(app, run_id)
+        try:
+            with run_lock(run_dir):
+                if not (run_dir / "manifest.json").is_file():
+                    abort(404)
+                manifest = read_json(run_dir / "manifest.json")
+                collection = _collection_position(root, manifest)
+                if not collection or manifest.get("status") != "failed":
+                    raise PipelineError("Only failed reports in a collection can be retried here.")
+                invalidate_results(run_dir, manifest, "extraction")
+                manifest.update(status="running", current_stage="queued", progress=0,
+                                correction_rounds=0, errors=[], warnings=[])
+                save_manifest(run_dir, manifest)
+                _submit(app, "pipeline", run_dir, execute_run, run_dir, config)
+        except PipelineError as exc:
+            return run_detail(run_id, error=str(exc)), 409
+        return redirect(url_for("run_detail", run_id=run_id), code=303)
+
     @app.get("/runs/<run_id>/download/<artifact>")
     def download(run_id: str, artifact: str):
         if artifact not in DOWNLOADS:
@@ -747,7 +854,7 @@ def create_app(
         manifest = read_json(run_dir / "manifest.json")
         if artifact.startswith("final_rows") and manifest.get("status") != "approved":
             abort(404)
-        path = (run_dir / artifact).resolve()
+        path = resolve_path(run_dir / artifact)
         if path.parent != run_dir or not path.is_file():
             abort(404)
         return send_file(path, as_attachment=True, download_name=artifact)

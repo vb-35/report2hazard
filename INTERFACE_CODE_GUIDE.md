@@ -181,6 +181,7 @@ Flask then connects web addresses to Python functions. These connections are cal
 | `GET /runs/<run_id>/source/<document_id>` | `source_file()` | Open/download one allowlisted source document. |
 | `POST /runs/<run_id>/decision` | `decide()` | Approve, reject, or request a correction. |
 | `POST /runs/<run_id>/edit` | `edit_candidate()` | Save one candidate-field edit and re-evaluate it. |
+| `POST /runs/<run_id>/retry` | `retry_report()` | Requeue a failed child report with its saved model settings. |
 | `POST /runs/<run_id>/delete` | `delete_run()` | Permanently remove a completed run and owned copies. |
 | `GET /runs/<run_id>/download/<artifact>` | `download()` | Download an allowed result file. |
 
@@ -193,7 +194,7 @@ Flask then connects web addresses to Python functions. These connections are cal
 1. Read uploaded files, the optional folder path, and the selected report mode.
 2. Require exactly one input method: uploaded files **or** a folder. Read the model choices; empty fields keep the defaults.
 3. Clean uploaded filenames and allow only PDF, DOCX, or TXT.
-4. For a multi-report collection, require exactly one PDF.
+4. For a multi-report collection, accept one combined PDF or several individual report files.
 5. Create a saved run record.
 6. Queue either the ordinary pipeline or the PDF-separation workflow.
 7. Redirect the browser to the new progress page.
@@ -208,27 +209,29 @@ Both JavaScript and Python validate the form. Browser validation gives quick fee
 
 ### 4.6 Multi-report collections
 
-`_prepare_collection()` handles a PDF that contains several reports:
+`_prepare_collection()` splits a combined PDF or uses the individual files already supplied.
 
 ```python
 # Mark the parent collection as being prepared.
 manifest["stages"]["preparation"] = "running"
 
-# Split the source PDF into separate report files.
-split_paths = split_event_reports(source, destination, client, config)
+# Split a combined PDF when the collection has one source.
+paths = split_event_reports(source, destination, client, config) if combined else sources
 
-# Give every separated report its own normal run and remember it as a child.
-for path in split_paths:
-    child = create_run(...)
-    child["parent_run_id"] = manifest["run_id"]
+# Give every report its own run and save the parent and worker with the child.
+for path in paths:
+    child = create_run(..., parent_run_id=manifest["run_id"])
     manifest["child_runs"].append(...)
+
+# Publish the complete child list before running extraction.
+save_manifest(run_dir, manifest)
 
 # Process the child reports one at a time.
 for child in manifest["child_runs"]:
     execute_run(...)
 ```
 
-The collection page does not merge all results into one report. It acts as a parent dashboard linking to normal review pages for each separated child report.
+The collection page links to each child report's review page. If the PDF boundaries need review, it shows the separation diagnostics and the source PDF link.
 
 ### 4.7 Human decisions and edits
 
@@ -378,7 +381,7 @@ When the form is submitted, this script checks:
 
 - a report mode was chosen;
 - the user chose files or a folder, but not both;
-- a multi-report upload is exactly one PDF;
+- a collection with one uploaded file uses a PDF;
 - uploaded files total less than 100 MB.
 
 If valid, it disables the submit button to prevent double submission and shows an upload message. The server repeats the important checks for safety.
