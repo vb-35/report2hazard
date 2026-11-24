@@ -63,7 +63,9 @@ python -m multi_hazard_pipeline run INPUT_DIR results
 
 ### Choosing the model provider
 
-All model services are defined in one file, [`llm_providers.toml`](llm_providers.toml). Each profile gives the protocol (`openai` for any OpenAI-compatible API, `anthropic` for the Claude Messages API), the default model, the service URL and the name of the environment variable that holds the API key. Keys are never written to the file. Settings for one computer only go in `llm_providers.local.toml` (same layout, ignored by git); a profile there with the same id completes or overrides the shared one. Keep institution-specific services (an internal GPU router, a team subscription) there so the shared file stays generic, for example:
+Model provider profiles define the protocol and default model. HTTP profiles use `api = "openai"` or `api = "anthropic"` and can specify a service URL and an environment variable for the API key. Subscription profiles use `api = "claude_code"` or `api = "codex"` and use the installed CLI's sign-in. Put machine-specific settings in the gitignored `llm_providers.local.toml`. Profiles there extend or override the shared profiles by ID. [Shared provider profiles](llm_providers.toml)
+
+For example, a local override can configure an institutional router.
 
 ```toml
 [providers.self_hosted]
@@ -77,6 +79,8 @@ vision_base_url = "https://vision.example.org/v1"
 | `self_hosted` (default) | Your own OpenAI-compatible router at `TW_LLM_API_BASE_URL` (images too, unless `vision_base_url` is set) | `TW_LLM_API_KEY` | `nvidia/Qwen3.8-27B-NVFP4` |
 | `claude` | Claude API (Messages) | `ANTHROPIC_API_KEY` (or an `ant auth login` profile) | `claude-opus-5-5` |
 | `gpt` | OpenAI API (Responses) | `OPENAI_API_KEY` | `gpt-6.1` (check the IDs your account offers) |
+| `claude_code` | Claude Code subscription | Claude Code sign-in | `claude-opus-5-5` |
+| `codex` | ChatGPT subscription via Codex | `codex login` with ChatGPT | `gpt-6.2-sol` |
 
 To add another service (OpenRouter, Azure OpenAI, a local vLLM or Ollama server), copy a profile in the file and change its URL, key variable and model. Older runs recorded `openai` and `anthropic`; these remain aliases of `self_hosted` and `claude`.
 
@@ -84,7 +88,7 @@ In the interface, **Settings › Model providers** shows each provider's status 
 
 Choose the provider per run:
 
-- **Interface:** the start form's *Model* section lists every provider and says whether it is set up (key present, service URL known). The launcher asks only for the default provider's key.
+- **Interface:** the start form's *Model* section lists the providers and their setup status. HTTP provider status checks credentials and the service URL. For subscription providers, use the connection test to check the CLI sign-in.
 - **Command line:** every command that calls a model takes `--provider`, `--model` and `--effort`, for example `python -m multi_hazard_pipeline run INPUT_DIR results --provider claude --model claude-sonnet-5-5`.
 - **Default for all runs:** `$env:TW_LLM_PROVIDER = "gpt"`, or `default` in `llm_providers.toml`.
 
@@ -105,9 +109,20 @@ python -m multi_hazard_pipeline correct RUN_ARTIFACT_DIR --stage translation --c
 
 Exit codes are 0 approved, 1 failed, 2 invalid command usage, 3 awaiting human review, 4 revision required, and 5 rejected.
 
+### Segment a PDF report with a free agent
+
+Choose **Claude Code agent** or **Codex agent** under **Extraction method** on the start form to let the signed-in CLI read the PDFs and extract segments. The run page shows agent progress and lets you stop it. The agent interprets the report in its original language and supplies evidence quotes for each segment. The pipeline validates the candidate before opening it in the standard review workspace. Approved rows can go directly to localization.
+
+```sh
+python -m multi_hazard_pipeline segment-agent INPUT_DIR results --runner claude --effort low
+python -m multi_hazard_pipeline segment-agent INPUT_DIR results --runner codex --effort low
+```
+
+Supply the PDFs for one report together in `INPUT_DIR`. Use `--model` to select a model supported by the runner. The command uses the exit codes above and prints the run artifact directory for review or approval. If you use a separate CLI profile, point the provider's `config_dir` to its signed-in configuration folder.
+
 ## Selected images and PDF pages
 
-Use `analyze-image` to ask a question about a PNG, JPEG, WebP, or explicitly selected PDF pages. It uses the provider's vision service (`vision_base_url`, else its service URL) with the `/responses` endpoint, the provider's model and key. Override the service with `--api-base-url` (include `/v1`, not `/responses`) or the model with `--model`.
+Use `analyze-image` to ask a question about a PNG, JPEG, WebP, or explicitly selected PDF pages. OpenAI-compatible profiles use the vision service (`vision_base_url`, else its service URL) and the configured vision endpoint. Claude API profiles attach images through Messages, and subscription profiles pass images to the installed CLI. Use `--model` to override the model, or `--api-base-url` to override an OpenAI-compatible service.
 
 ```powershell
 .\.venv\Scripts\python.exe -m multi_hazard_pipeline analyze-image "report.pdf" --pages 2,5 --question "What does the map show about sediment deposition?" --output "analysis.json"
@@ -249,7 +264,7 @@ python -m multi_hazard_pipeline localize RUN_DIR --package package.json
 python -m multi_hazard_pipeline localize RUN_DIR --package package.json --resume
 ```
 
-Localization uses the provider's vision service (`vision_base_url`, else its service URL) with the `/responses` endpoint, the configured model and key. Override with `--api-base-url` or `--model`. Use `--text-only` to disable pictures and use the configured text API. Missing or unreadable report files/pages are logged and the available text evidence is retained; API failures are reported rather than silently changing modes.
+Localization sends report images through the selected provider's vision support described above. Use `--text-only` to disable pictures. Missing or unreadable report pages are logged and available text evidence is retained. Provider failures are reported.
 
 Vision mode sends the extracted text together with the figures and photos embedded in the report PDF (not pictures of whole pages), each with its page and the captions on that page. The frame, segment and correction calls receive up to eight figures from their evidence pages and the neighboring pages; the self-review receives only the figures the answer cites. Logos repeated on several pages are skipped, and captioned figures drawn as vector graphics are listed as not seen. Source PDFs must remain at the manifest's input paths; duplicate filenames across inputs are skipped as ambiguous.
 

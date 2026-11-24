@@ -39,6 +39,8 @@ STATUS_LABELS = {
     "approved": "Approved",
     "split": "Reports separated",
     "completed": "Completed",
+    "stopping": "Stopping",
+    "stopped": "Stopped",
 }
 REPORT_MODES = {"single", "multi"}
 REVIEWABLE = {"awaiting_human_review", "revision_required"}
@@ -146,6 +148,7 @@ def _recover_interrupted(root: Path) -> list[str]:
     another live process (a command-line run, a batch, a second interface) and runs without a marker are left alone.
     Extraction approval is kept: an interrupted localization only fails the localization stage.
     """
+    from .agent_runs import is_launched
     from .localization_web import BUSY
 
     recovered = []
@@ -155,12 +158,12 @@ def _recover_interrupted(root: Path) -> list[str]:
             with run_lock(run_dir):
                 manifest = read_json(path)
                 changed = False
-                launched_agent = (manifest.get("agent") or {}).get("launched")
+                launched_agent = is_launched(manifest) and not manifest.get("finished_at")
                 if (manifest.get("status") in {"running", "queued"} | ({"stopping"} if launched_agent else set())
                         and worker_alive(manifest.get("worker")) is False):
                     if launched_agent:
                         # The agent process may still be working, but nothing records or reports it any more.
-                        manifest.update(activity="Interrupted: the interface stopped while the agent was running",
+                        manifest.update(activity="Interrupted: the launcher stopped while the agent was running",
                                         error=INTERRUPTED + "; start a new agent run", finished_at=utc_now())
                     stage = manifest.get("current_stage") or "pipeline"
                     manifest["status"] = "failed"
@@ -357,6 +360,7 @@ def _list_runs(root: Path) -> list[dict[str, Any]]:
                 "activity": (manifest.get("current_stage") or "").replace("_", " ").capitalize(),
                 "progress": manifest.get("progress") or 0, "created_at": manifest.get("created_at", ""),
                 "localization": localization,
+                "agent_segmentation": manifest.get("kind") == "agent_segmentation",
             })
     for run in runs:
         run["folder"] = _display_path(root / run["run_id"])
@@ -408,7 +412,7 @@ def _delete_run(root: Path, run_dir: Path) -> None:
             raise PipelineError("This report belongs to a collection; delete the whole collection instead.")
         doomed = [run_dir.name] + [child["run_id"] for child in manifest.get("child_runs") or []
                                    if child["run_id"] in manifests]
-        if any(manifests[run_id].get("status") in {"running", "queued"}
+        if any(manifests[run_id].get("status") in {"running", "queued", "stopping"}
                or (manifests[run_id].get("localization") or {}).get("status") in {"running", "queued"}
                for run_id in doomed):
             raise PipelineError("This run is still processing. Wait until it finishes before deleting it.")
@@ -489,6 +493,8 @@ def create_app(
     config: PipelineConfig = DEFAULT_CONFIG,
     executor: Any | None = None,
 ) -> Flask:
+    from . import agent_runs
+
     app = Flask(__name__)
     root = resolve_path(artifact_root)
     root.mkdir(parents=True, exist_ok=True)
@@ -513,14 +519,19 @@ def create_app(
         uploads = [item for item in request.files.getlist("files") if item.filename]
         input_dir = request.form.get("input_dir", "").strip()
         report_mode = request.form.get("report_mode", "")
+        runner = request.form.get("agent_runner", "")
         if report_mode not in REPORT_MODES:
             return index_error("Choose whether this is a single report or a multi-report collection.")
         if bool(uploads) == bool(input_dir):
             return index_error("Choose uploaded files or one existing input directory.")
+        if runner and report_mode != "single":
+            return index_error("Agent segmentation takes one report supplied as one or more companion PDFs.")
         try:
             # Recorded in the manifest, so corrections and edits of this run keep the same provider and model.
-            run_config = replace(config, llm=llm_from_choices(config.llm, request.form.get("provider"),
-                                                              request.form.get("model"), request.form.get("effort")))
+            run_config = config if runner else replace(
+                config, llm=llm_from_choices(config.llm, request.form.get("provider"),
+                                             request.form.get("model"), request.form.get("effort"))
+            )
         except PipelineError as exc:
             return index_error(str(exc))
         upload_dir = None
@@ -547,6 +558,14 @@ def create_app(
                 selected = discover_inputs(source_dir)
             if report_mode == "multi" and (len(selected) != 1 or selected[0].suffix.lower() != ".pdf"):
                 raise PipelineError("A multi-report collection must be exactly one PDF file.")
+            if runner:
+                run_dir = agent_runs.create_segmentation_run(
+                    source_dir, root, runner=runner, model=request.form.get("agent_model"),
+                    effort=request.form.get("agent_effort"), config=config, input_paths=selected,
+                    doc_id=_uploaded_report_id(selected) if uploads else None,
+                )
+                agent_runs.start_agent_run(run_dir, config=config)
+                return redirect(url_for("agent_run_detail", run_id=run_dir.name), code=303)
             manifest = create_run(
                 source_dir, root, run_config, input_paths=selected,
                 doc_id=_uploaded_report_id(selected) if uploads else None,
@@ -565,7 +584,7 @@ def create_app(
             _submit(app, "preparation", run_dir, _prepare_collection, run_dir, run_config)
         else:
             save_manifest(run_dir, manifest)
-            _submit(app, "pipeline", run_dir, execute_run, run_dir, config)
+            _submit(app, "pipeline", run_dir, execute_run, run_dir, run_config)
         return redirect(url_for("run_detail", run_id=manifest["run_id"]), code=303)
 
     @app.get("/runs/<run_id>")
@@ -577,7 +596,8 @@ def create_app(
         if is_provided(manifest):
             # A localization test has no extraction to review.
             return redirect(url_for("localization_detail", run_id=run_id))
-        if (manifest.get("agent") or {}).get("launched"):
+        if agent_runs.is_launched(manifest) and (manifest["kind"] == agent_runs.AGENT_KIND
+                                                or not manifest["agent"].get("segments")):
             return redirect(url_for("agent_run_detail", run_id=run_id))
         status = _display_status(manifest)
         return render_template(
@@ -775,6 +795,7 @@ def create_app(
         return dict(llm_providers=PROVIDERS, default_provider=preselected, provider_models=models,
                     provider_suggestions=suggestions, effort_levels=EFFORT_LEVELS,
                     default_effort=config.llm.reasoning_effort, provider_label=provider_label,
+                    segment_runners=agent_runs.RUNNERS, runner_available=agent_runs.runner_availability(),
                     provider_states={key: provider_status(key) for key in PROVIDERS})
 
     from .agent_web import register_agent_runs

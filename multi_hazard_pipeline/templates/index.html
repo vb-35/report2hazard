@@ -43,7 +43,17 @@
     </label>
     <p class="selected-files hint" id="selected-files" aria-live="polite">No files selected</p>
     <p class="hint upload-guidance">Multiple files are supported when they belong to the same report.</p>
-    <fieldset class="option-group model-choice"><legend>Model</legend>
+    <label>Extraction method<select name="agent_runner" id="segment-runner">
+      <option value="">Pipeline</option>
+      {% for key, runner in segment_runners.items() %}<option value="{{ key }}" data-efforts='{{ runner.efforts | list | tojson }}'
+        {% if not runner_available[key] %}disabled{% endif %}>{{ runner.label }} agent{% if not runner_available[key] %} (unavailable){% endif %}</option>{% endfor %}
+    </select></label>
+    <fieldset id="segment-agent-options" class="option-group" hidden disabled><legend>Agent model</legend>
+      <label>Model<input name="agent_model" placeholder="Provider default" autocomplete="off"></label>
+      <label>Reasoning effort<select name="agent_effort"><option value="">Pipeline default</option></select></label>
+      <p class="hint">Choose a single report with companion PDFs. The agent uses the CLI sign-in and delivers candidates for review.</p>
+    </fieldset>
+    <fieldset id="pipeline-model-options" class="option-group model-choice"><legend>Model</legend>
       {% set settings = {} %}{% include "_model_options.html" %}
       <p class="hint">Corrections and edits of this report later use the same provider and model.</p>
     </fieldset>
@@ -66,9 +76,9 @@
     <a class="run-card" href="{{ run.url or url_for('run_detail', run_id=run.run_id) }}">
       <span class="run-card__main"><strong>{% if run.kind == 'localization' %}<span class="kind-tag">Localization test</span> {% elif run.kind == 'agent' %}<span class="kind-tag">Agent run</span> {% endif %}{{ run.title }}</strong><span class="run-activity">{{ run.activity }}{% if run.kind in ['localization', 'agent'] and run.subtitle %} · {{ run.subtitle }}{% endif %}</span></span>
       <span class="run-card__meta"><span class="badges"><span class="badge">{{ run.status_label }}</span>{% if run.localization %}<span class="badge badge-map">Map: {{ run.localization | replace('_', ' ') }}</span>{% endif %}</span>{% if run.kind not in ['localization', 'agent'] %}<span class="progress-value">{{ run.progress }}%</span>{% endif %}</span>
-      <span class="run-card__foot"><small>{% if run.kind == 'localization' %}Localization test{% elif run.kind == 'agent' and run.subtitle == 'Started here' %}Free agent run{% elif run.kind == 'agent' %}Agent localization{% elif run.collection %}Collection · {{ run.report_count }} report(s){% else %}Single report{% endif %}</small><code>{{ run.run_id }}</code></span>
+      <span class="run-card__foot"><small>{% if run.kind == 'localization' %}Localization test{% elif run.kind == 'agent' and run.subtitle == 'Started here' %}Free agent run{% elif run.kind == 'agent' %}Agent localization{% elif run.agent_segmentation %}Agent segmentation{% elif run.collection %}Collection · {{ run.report_count }} report(s){% else %}Single report{% endif %}</small><code>{{ run.run_id }}</code></span>
     </a>
-    {% set busy = run.status in ['running', 'queued'] %}
+    {% set busy = run.status in ['running', 'queued', 'stopping'] %}
     <button type="button" class="delete-run quiet-danger" data-url="{{ url_for('delete_run', run_id=run.run_id) }}"
       data-title="{{ run.title }}" data-folder="{{ run.folder }}" data-reports="{{ run.report_count if run.collection else 0 }}"
       {% if busy %}disabled title="Wait until processing finishes to delete this run"{% endif %}

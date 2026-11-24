@@ -103,7 +103,9 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 PROVIDERS_FILE = PROJECT_DIR / "llm_providers.toml"
 LOCAL_PROVIDERS_FILE = PROJECT_DIR / "llm_providers.local.toml"
 # "claude_code": the Claude Code CLI with the sign-in in `config_dir` (a Claude subscription; no API key is used).
-PROVIDER_APIS = ("openai", "anthropic", "claude_code")
+PROVIDER_APIS = ("openai", "anthropic", "claude_code", "codex")
+CLI_APIS = ("claude_code", "codex")
+CODEX_EFFORTS = ("low", "medium", "high", "xhigh")
 PROFILE_DEFAULTS: dict[str, Any] = {
     "label": "", "api": "openai", "model": "", "models": [], "api_key_env": "", "base_url": "", "base_url_env": "",
     "endpoint": "/chat/completions", "vision_base_url": "", "vision_endpoint": "/responses", "send_temperature": True,
@@ -118,6 +120,8 @@ BUILTIN_PROVIDERS: dict[str, Any] = {
                         "api_key_env": "TW_LLM_API_KEY", "base_url_env": "TW_LLM_API_BASE_URL"},
         "claude": {"label": "Claude (Anthropic API)", "api": "anthropic", "model": "claude-opus-5-5",
                    "api_key_env": "ANTHROPIC_API_KEY"},
+        "claude_code": {"label": "Claude Code subscription", "api": "claude_code", "model": "claude-opus-5-5"},
+        "codex": {"label": "Codex subscription", "api": "codex", "model": "gpt-6.2-sol", "efforts": CODEX_EFFORTS},
     },
 }
 
@@ -334,17 +338,19 @@ def provider_status(provider: str) -> dict[str, Any]:
     profile = PROVIDERS[resolve_provider(provider)]
     problems, notes = [], []
     key_env = profile["api_key_env"]
-    if profile["api"] == "claude_code":
-        from .claude_code_provider import config_dir, status_problems
+    if profile["api"] in CLI_APIS:
+        from . import claude_code_provider, codex_provider
 
-        problems = status_problems(profile)
-        notes.append(f"Claude Code sign-in in {config_dir(profile) or 'the default folder'}; no API key is used")
+        transport, label = ((claude_code_provider, "Claude Code") if profile["api"] == "claude_code"
+                            else (codex_provider, "Codex"))
+        problems = transport.status_problems(profile)
+        notes.append(f"{label} sign-in in {transport.config_dir(profile) or 'the default folder'}; no API key is used")
         return {"id": profile["id"], "label": profile["label"], "api": profile["api"], "model": profile["model"],
                 "base_url": "", "key_env": "", "key_set": False, "ready": not problems, "problems": problems,
                 "notes": notes}
     if key_env and not setting_from_env(key_env):
         if profile["api"] == "anthropic":
-            notes.append(f"{key_env} is not set (an `ant auth login` profile also works)")
+            notes.append(f"{key_env} is not set (ANTHROPIC_AUTH_TOKEN or an `ant auth login` profile also works)")
         else:
             problems.append(f"{key_env} is not set")
     if profile["api"] == "openai" and not provider_base_url(profile):
@@ -409,7 +415,7 @@ class LLMConfig:
 
     @property
     def api(self) -> str:
-        """Wire protocol of the provider: "openai" (OpenAI-compatible) or "anthropic"."""
+        """Wire protocol or CLI transport for this profile."""
         return self.profile["api"]
 
     def with_provider(self, provider: str | None, model: str | None = None) -> "LLMConfig":
@@ -424,7 +430,7 @@ class LLMConfig:
 
     def for_images(self, api_base_url: str | None = None) -> "LLMConfig":
         """Settings for requests with images. OpenAI-compatible providers send them to the Responses API, on the
-        profile's vision service when it has one; Claude takes images in the Messages API."""
+        profile's vision service when it has one. Other providers attach images in their own transport."""
         from dataclasses import replace
 
         if self.api != "openai":
@@ -433,15 +439,15 @@ class LLMConfig:
                        text_endpoint=self.profile["vision_endpoint"])
 
     def api_key_from_env(self) -> str:
-        if not self.api_key_env_var or self.api == "claude_code":
-            return ""  # a local service that needs no key, or the Claude Code sign-in
+        if not self.api_key_env_var or self.api in CLI_APIS:
+            return ""  # a local service that needs no key, or a CLI sign-in
         api_key = setting_from_env(self.api_key_env_var)
         if not api_key and self.api != "anthropic":
             from .errors import PipelineError
 
             raise PipelineError(f"missing required environment variable {self.api_key_env_var} "
                                 f"(API key of provider {self.provider!r})")
-        # The Anthropic SDK also finds ANTHROPIC_AUTH_TOKEN or an `ant auth login` profile by itself.
+        # The Anthropic transport can also use a bearer token or an `ant auth login` profile.
         return api_key
 
 

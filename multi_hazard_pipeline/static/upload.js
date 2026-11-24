@@ -1,6 +1,21 @@
 const form = document.querySelector('#upload-form');
 const fileInput = form.elements.files;
 const selection = document.querySelector('#selected-files');
+const runner = form.elements.agent_runner;
+const updateMethod = () => {
+  const agent = document.querySelector('#segment-agent-options');
+  const pipeline = document.querySelector('#pipeline-model-options');
+  agent.hidden = agent.disabled = !runner.value;
+  pipeline.hidden = pipeline.disabled = Boolean(runner.value);
+  fileInput.accept = runner.value ? '.pdf' : '.docx,.pdf,.txt';
+  const effort = form.elements.agent_effort;
+  const current = effort.value;
+  const levels = JSON.parse(runner.selectedOptions[0].dataset.efforts || '[]');
+  effort.replaceChildren(new Option('Pipeline default', ''),
+    ...levels.map(level => new Option(level, level, false, level === current)));
+};
+runner.addEventListener('change', updateMethod);
+updateMethod();
 fileInput.addEventListener('change', () => {
   const files = [...fileInput.files];
   selection.textContent = files.length
@@ -23,6 +38,12 @@ form.addEventListener('submit', event => {
     event.preventDefault();
     message.classList.add('error');
     message.textContent = 'Choose report files or enter a folder, using just one of these options.';
+    return;
+  }
+  if (runner.value && (mode !== 'single' || files.some(file => !file.name.toLowerCase().endsWith('.pdf')))) {
+    event.preventDefault();
+    message.classList.add('error');
+    message.textContent = 'Agent segmentation takes a single report supplied as one or more companion PDFs.';
     return;
   }
   if (mode === 'multi' && files.length && (files.length !== 1 || !files[0].name.toLowerCase().endsWith('.pdf'))) {

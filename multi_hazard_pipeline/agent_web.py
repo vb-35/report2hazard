@@ -1,4 +1,4 @@
-"""Interface pages for free agent runs (Claude Code or Codex working through the segment_mapping toolkit)."""
+"""Interface pages for free Claude Code and Codex runs."""
 from __future__ import annotations
 
 import shutil
@@ -24,12 +24,17 @@ def _state(run_dir: Path) -> dict:
     from .localization_web import _output_files, OUTPUTS
 
     manifest = read_json(run_dir / "manifest.json")
-    files = _output_files(run_dir)
+    if not agent_runs.is_launched(manifest):
+        abort(404)
+    segmentation = manifest["kind"] == agent_runs.SEGMENTATION_KIND
+    files = [] if segmentation else _output_files(run_dir)
+    published = segmentation and bool(manifest["agent"].get("segments"))
     return dict(
         status=manifest.get("status"), status_label=agent_runs.STATUS_LABELS.get(manifest.get("status"), manifest.get("status")),
-        busy=manifest.get("status") in agent_runs.BUSY, activity=manifest.get("activity") or "",
+        busy=manifest.get("status") in agent_runs.BUSY and not manifest.get("finished_at"), activity=manifest.get("activity") or "",
         error=manifest.get("error"), log=manifest.get("log", [])[-60:],
         started_at=manifest.get("started_at"), finished_at=manifest.get("finished_at"),
+        review_url=url_for("run_detail", run_id=run_dir.name) if published else None,
         map_url=url_for("localization_output", run_id=run_dir.name, artifact="segments_map.html")
                 if "segments_map.html" in files else None,
         downloads=[dict(label=OUTPUTS.get(name, "Complete review ZIP"), name=name,
@@ -126,12 +131,15 @@ def register_agent_runs(app, get_run_dir) -> None:
         from .localization_compare import comparable_groups
 
         agent = manifest.get("agent") or {}
-        group = next((g for g in comparable_groups(root) if any(r["run_id"] == run_id for r in g["runs"])), None)
+        segmentation = manifest["kind"] == agent_runs.SEGMENTATION_KIND
+        group = None if segmentation else next(
+            (g for g in comparable_groups(root) if any(r["run_id"] == run_id for r in g["runs"])), None
+        )
         compare_url = url_for("compare_localizations", report=group["signature"],
                               runs=[r["run_id"] for r in group["runs"]][:6]) if group else None
         return render_template("agent_run.html", manifest=manifest, agent=agent, state=_state(run_dir),
                                runner_label=agent_runs.RUNNERS.get(agent.get("runner"), {}).get("label", "Agent"),
-                               compare_url=compare_url, error=error)
+                               compare_url=compare_url, segmentation=segmentation, error=error)
 
     @app.get("/agent-runs/<run_id>/status")
     def agent_run_status(run_id):

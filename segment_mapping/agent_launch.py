@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -38,6 +39,8 @@ def _outside_project(*paths: Path) -> list[Path]:
 
 def build_command(a, run_dir: Path, report: Path, last_message: Path) -> tuple[list[str], dict[str, str]]:
     """The agent CLI command and the environment changes it needs. The prompt is sent on stdin."""
+    cwd = Path(getattr(a, "cwd", PROJECT)).resolve()
+    segmentation = cwd == run_dir
     env: dict[str, str] = {}
     if a.runner == "claude":
         command = [_executable("claude"), "-p", "--output-format", "stream-json", "--verbose",
@@ -45,7 +48,8 @@ def build_command(a, run_dir: Path, report: Path, last_message: Path) -> tuple[l
                    "--permission-mode", "bypassPermissions" if a.full_access else "auto"]
         # The run folder must be writable and the report readable. Only the run folder itself is granted, not its
         # parent, which may hold other runs. (Shell commands are governed by the permission mode, not by these.)
-        for folder in _outside_project(run_dir, report.parent):
+        folders = [report.parent] if segmentation and not report.is_relative_to(cwd) else _outside_project(run_dir, report.parent)
+        for folder in folders:
             command += ["--add-dir", str(folder)]
         if a.model:
             command += ["--model", a.model]
@@ -53,16 +57,24 @@ def build_command(a, run_dir: Path, report: Path, last_message: Path) -> tuple[l
             command += ["--effort", a.effort]
         # Blind runs: no project memory or CLAUDE.md notes about earlier runs.
         env.update(CLAUDE_CODE_DISABLE_AUTO_MEMORY="1", CLAUDE_CODE_DISABLE_CLAUDE_MDS="1")
+        if getattr(a, "config_dir", None):
+            env["CLAUDE_CONFIG_DIR"] = a.config_dir
     else:
         command = [_executable("codex"), "exec", "--json", "--ephemeral", "--skip-git-repo-check",
-                   "-C", str(PROJECT), "-o", str(last_message)]
+                   "-C", str(cwd), "-o", str(last_message)]
         if a.full_access:
             command.append("--dangerously-bypass-approvals-and-sandbox")
         else:
             # Writes stay inside the project (and the run folder); downloads need network access.
-            command += ["-s", "workspace-write", "-c", "sandbox_workspace_write.network_access=true"]
-            for folder in _outside_project(run_dir):
-                command += ["--add-dir", str(folder)]
+            command += ["-s", "workspace-write"]
+            if not segmentation:
+                command += ["-c", "sandbox_workspace_write.network_access=true"]
+                for folder in _outside_project(run_dir):
+                    command += ["--add-dir", str(folder)]
+        if getattr(a, "subscription_only", False):
+            command += ["--ignore-user-config", "-c", 'forced_login_method="chatgpt"']
+        if getattr(a, "config_dir", None):
+            env["CODEX_HOME"] = a.config_dir
         if a.model:
             command += ["-m", a.model]
         if a.effort:
@@ -112,7 +124,10 @@ def stop_process(process) -> None:
     if os.name == "nt":
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
     else:
-        process.terminate()
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
 
 
 def launch(a, prompt: str, *, log=_stderr, on_start=None) -> dict:
@@ -122,6 +137,7 @@ def launch(a, prompt: str, *, log=_stderr, on_start=None) -> dict:
     """
     run_dir = Path(a.run).resolve()
     report = Path(a.report).resolve()
+    cwd = Path(getattr(a, "cwd", PROJECT)).resolve()
     if (run_dir / "run.json").exists():
         raise SystemExit(f"{run_dir} already contains a run; use a new folder per model/run.")
     log_dir = run_dir / "agent"
@@ -132,7 +148,7 @@ def launch(a, prompt: str, *, log=_stderr, on_start=None) -> dict:
     last_message = log_dir / "final_message.txt"
     command, env_changes = build_command(a, run_dir, report, last_message)
     summary = {"runner": a.runner, "model": a.model or "CLI default", "effort": a.effort or "CLI default",
-               "full_access": bool(a.full_access), "cwd": str(PROJECT), "command": command, "env": env_changes,
+               "full_access": bool(a.full_access), "cwd": str(cwd), "command": command, "env": env_changes,
                "prompt": str(log_dir / "prompt.txt")}
     if a.dry_run:
         _stderr(json.dumps(summary, indent=2))
@@ -144,15 +160,23 @@ def launch(a, prompt: str, *, log=_stderr, on_start=None) -> dict:
     if a.runner == "claude":
         # Free runs use the Claude Code sign-in (subscription). An API key in the environment, e.g. the one the
         # interface uses for its Anthropic provider, would take precedence and bill the run to that key instead.
-        for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+        from multi_hazard_pipeline.claude_code_provider import REMOVED_ENV
+
+        for name in REMOVED_ENV:
+            env.pop(name, None)
+    elif getattr(a, "subscription_only", False):
+        from multi_hazard_pipeline.codex_provider import REMOVED_ENV
+
+        for name in REMOVED_ENV:
             env.pop(name, None)
     env.update(env_changes)
     summary["started"] = _now()
     transcript = log_dir / "transcript.jsonl"
     final = None
     with transcript.open("w", encoding="utf-8") as out:
-        process = subprocess.Popen(command, cwd=PROJECT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        process = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                                   start_new_session=os.name != "nt")
         try:
             if on_start is not None:
                 on_start(process)
@@ -188,9 +212,10 @@ def launch(a, prompt: str, *, log=_stderr, on_start=None) -> dict:
         code = process.wait()
     if final and not last_message.exists():
         last_message.write_text(final, encoding="utf-8")
+    result_file = getattr(a, "result_file", "outputs/segments_map.html")
     summary.update(finished=_now(), exit_code=code, transcript=str(transcript),
                    run_created=(run_dir / "run.json").exists(),
-                   delivered=(run_dir / "outputs" / "segments_map.html").exists())
+                   delivered=(run_dir / result_file).exists())
     (log_dir / "agent_run.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     log(f"Agent finished with exit code {code}. Log: {log_dir}")
     return summary

@@ -250,9 +250,9 @@ class AgentStateTests(TestCase):
         from multi_hazard_pipeline import agent_runs
         from multi_hazard_pipeline.errors import PipelineError
 
-        agent_runs._PROCESSES["run"] = SimpleProcess()
+        agent_runs._PROCESSES[self.run] = SimpleProcess()
         agent_runs._finish(self.run, {"exit_code": 1}, None)
-        self.assertNotIn("run", agent_runs._PROCESSES)
+        self.assertNotIn(self.run, agent_runs._PROCESSES)
         with self.assertRaises(PipelineError):
             agent_runs.stop_agent_run(self.run)
         self.assertEqual(self.manifest()["status"], "failed")
@@ -261,7 +261,7 @@ class AgentStateTests(TestCase):
         from multi_hazard_pipeline import agent_runs
 
         process = SimpleProcess()
-        agent_runs._PROCESSES["run"] = process
+        agent_runs._PROCESSES[self.run] = process
         with patch("segment_mapping.agent_launch.stop_process") as stop:
             agent_runs.stop_agent_run(self.run)
         stop.assert_called_once_with(process)

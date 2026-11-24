@@ -22,7 +22,7 @@ EXIT_CODES = {
 }
 
 
-COMMANDS = {"run", "split", "approve", "reject", "correct", "serve", "localize", "analyze-image", "providers"}
+COMMANDS = {"run", "segment-agent", "split", "approve", "reject", "correct", "serve", "localize", "analyze-image", "providers"}
 
 
 def add_model_options(command: argparse.ArgumentParser) -> None:
@@ -41,6 +41,14 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("input_dir")
     run.add_argument("output_dir", nargs="?", default="results")
     add_model_options(run)
+    from .agent_runs import RUNNERS
+
+    agent = subcommands.add_parser("segment-agent", help="extract a PDF report with Claude Code or Codex for human review")
+    agent.add_argument("input_dir", help="directory containing companion PDFs for one report")
+    agent.add_argument("output_dir", help="directory in which to create the run")
+    agent.add_argument("--runner", choices=RUNNERS, required=True)
+    agent.add_argument("--model", help="model (default: the runner's provider profile)")
+    agent.add_argument("--effort", help="reasoning effort supported by the chosen runner")
     split = subcommands.add_parser("split", help="split a PDF collection into event-report PDFs")
     split.add_argument("input_pdf")
     split.add_argument("output_dir", nargs="?", default="results/split")
@@ -135,6 +143,28 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     elif args.command == "run":
         result = run_pipeline(args.input_dir, args.output_dir, config)
+    elif args.command == "segment-agent":
+        from .agent_runs import create_segmentation_run, start_agent_run, stop_agent_run
+        from .core import read_json, resolve_path
+        from .errors import PipelineError
+
+        try:
+            run_dir = create_segmentation_run(resolve_path(args.input_dir), resolve_path(args.output_dir),
+                                              runner=args.runner, model=args.model, effort=args.effort)
+            worker = start_agent_run(run_dir, lambda message: print(message, file=sys.stderr, flush=True))
+            try:
+                worker.join()
+            except KeyboardInterrupt:
+                try:
+                    stop_agent_run(run_dir)
+                except PipelineError:
+                    pass  # The agent finished while the interrupt was arriving.
+                _wait_for_agent(run_dir)
+                return 130
+            result = read_json(run_dir / "manifest.json")
+        except (OSError, ValueError, PipelineError) as exc:
+            print(f"agent segmentation failed: {exc}", file=sys.stderr)
+            return 1
     elif args.command == "split":
         try:
             paths = split_event_reports(
@@ -192,6 +222,16 @@ def main(argv: list[str] | None = None) -> int:
         if human_path.exists():
             print(f"Human review: {human_path}")
     return EXIT_CODES.get(result.get("status"), 1)
+
+
+def _wait_for_agent(run_dir: Path) -> None:
+    """After Ctrl-C, allow the worker to record the terminal state and its transcript."""
+    from time import sleep
+
+    from .core import read_json
+
+    while read_json(run_dir / "manifest.json").get("status") == "stopping":
+        sleep(0.1)
 
 
 def list_providers(test: str | None = None, model: str | None = None) -> int:
