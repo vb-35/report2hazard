@@ -6,7 +6,12 @@ module turns it into a Messages API request and returns the answer in the chat-c
 """
 from __future__ import annotations
 
+import json
+import ssl
+from http.client import IncompleteRead
+from types import SimpleNamespace
 from typing import Any
+from urllib import error, request
 
 from .errors import PipelineError
 
@@ -45,8 +50,8 @@ def _sdk():
     try:
         import anthropic
     except ImportError as exc:
-        raise PipelineError("the Anthropic provider needs the anthropic package: "
-                            ".venv\\Scripts\\python.exe -m pip install -r requirements.txt") from exc
+        raise PipelineError("Set ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN for Claude API access. "
+                            "Using an `ant auth login` profile requires the optional anthropic package.") from exc
     return anthropic
 
 
@@ -229,17 +234,24 @@ def as_chat_completion(message: Any) -> dict[str, Any]:
 
 
 class AnthropicTransport:
-    """One SDK client per ChatClient. SDK retries are off: ChatClient owns retries and time limits."""
+    """Stream Messages over HTTP. The optional SDK handles discovery of existing ant login profiles."""
 
     def __init__(self, api_key: str | None):
-        anthropic = _sdk()
-        self._sdk_module = anthropic
         from .config import setting_from_env
 
         # A key that is not scoped to one workspace must name the workspace on every request.
         workspace = setting_from_env("ANTHROPIC_WORKSPACE_ID")
-        headers = {"anthropic-workspace-id": workspace} if workspace else None
-        self._client = anthropic.Anthropic(api_key=api_key or None, max_retries=0, default_headers=headers)
+        self._headers = {"anthropic-workspace-id": workspace} if workspace else {}
+        self._base_url = setting_from_env("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
+        self._client = None
+        api_key = api_key or setting_from_env("ANTHROPIC_API_KEY")
+        if api_key:
+            self._headers["x-api-key"] = api_key
+        elif token := setting_from_env("ANTHROPIC_AUTH_TOKEN"):
+            self._headers["Authorization"] = f"Bearer {token}"
+        else:
+            self._sdk_module = _sdk()
+            self._client = self._sdk_module.Anthropic(max_retries=0, default_headers=self._headers)
 
     def send(self, params: dict[str, Any], *, timeout_seconds: float, request_error: type,
              schema: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -257,6 +269,8 @@ class AnthropicTransport:
                               request_error=request_error)
 
     def _send(self, params: dict[str, Any], *, timeout_seconds: float, request_error: type) -> dict[str, Any]:
+        if self._client is None:
+            return self._send_http(params, timeout_seconds=timeout_seconds, request_error=request_error)
         anthropic = self._sdk_module
         client = self._client.with_options(timeout=timeout_seconds)
         # Fallbacks are a beta parameter, so those requests go through the beta namespace.
@@ -275,6 +289,66 @@ class AnthropicTransport:
             raise request_error(f"Anthropic API request timed out: {exc}", retryable=True) from exc
         except anthropic.APIConnectionError as exc:
             raise request_error(f"Anthropic API request failed: {exc}", retryable=True) from exc
+
+    def _send_http(self, params: dict[str, Any], *, timeout_seconds: float, request_error: type) -> dict[str, Any]:
+        headers = {**self._headers, "Content-Type": "application/json", "Accept": "text/event-stream",
+                   "anthropic-version": "2023-06-01"}
+        body = {**params, "stream": True}
+        if betas := body.pop("betas", None):
+            headers["anthropic-beta"] = ",".join(betas)
+        req = request.Request(self._base_url.rstrip("/") + "/v1/messages", json.dumps(body).encode("utf-8"), headers)
+        try:
+            with request.urlopen(req, timeout=timeout_seconds) as response:
+                return self._read_stream(response, request_error)
+        except error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            try:
+                kind = _error_type(json.loads(detail))
+            except ValueError:
+                kind = None
+            raise request_error(f"Anthropic API HTTP {exc.code} ({kind or 'unknown error'}): {detail[:600]}",
+                                retryable=exc.code in {408, 409, 425, 429} or exc.code >= 500
+                                or kind in TRANSIENT_ERRORS,
+                                retry_after=_retry_after_header(exc)) from exc
+        except error.URLError as exc:
+            raise request_error(f"Anthropic API request failed: {exc.reason}",
+                                retryable=not isinstance(exc.reason, (ValueError, ssl.SSLError))) from exc
+        except (TimeoutError, ConnectionError, IncompleteRead) as exc:
+            raise request_error(f"Anthropic API request failed: {exc}", retryable=True) from exc
+
+    @staticmethod
+    def _read_stream(response, request_error: type) -> dict[str, Any]:
+        """Only text blocks and finalized message metadata enter the shared chat response."""
+        message, text = {}, []
+        for line in response:
+            if not line.startswith(b"data:"):
+                continue
+            try:
+                event = json.loads(line[5:])
+            except ValueError as exc:
+                raise request_error("Anthropic API returned invalid stream data", retryable=True) from exc
+            kind = event.get("type")
+            if kind == "error":
+                error_type = _error_type(event)
+                raise request_error(f"Anthropic API stream error ({error_type}): {event.get('error')}",
+                                    retryable=error_type in TRANSIENT_ERRORS)
+            if kind == "message_start":
+                message = event["message"]
+            elif kind == "content_block_start" and event["content_block"]["type"] == "text":
+                text.append(event["content_block"]["text"])
+            elif kind == "content_block_delta" and event["delta"]["type"] == "text_delta":
+                text.append(event["delta"]["text"])
+            elif kind == "message_delta":
+                message.update(event["delta"])
+                message.setdefault("usage", {}).update(event.get("usage") or {})
+            elif kind == "message_stop" and message.get("stop_reason"):
+                details = message.get("stop_details") or {}
+                return as_chat_completion(SimpleNamespace(
+                    id=message["id"], model=message["model"], stop_reason=message["stop_reason"],
+                    stop_details=SimpleNamespace(**details), usage=message.get("usage"),
+                    content=[SimpleNamespace(type="text", text="".join(text))],
+                ))
+        raise request_error("Anthropic API stream ended before the message was complete", retryable=True)
 
 
 # Schemas the API refused to compile (too many unions or optional fields, "too complex"). Requests with them describe

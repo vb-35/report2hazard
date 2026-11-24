@@ -43,8 +43,11 @@ def recorded_language_config(config: PipelineConfig, manifest: dict[str, Any]) -
 
             raise PipelineError(f"This run used the model provider {saved['llm_provider']!r}, which llm_providers.toml "
                                 f"no longer defines: add it back to correct this run. ({exc})") from exc
-        if "reasoning_effort" in saved:
-            llm = replace(llm, reasoning_effort=saved["reasoning_effort"])
+        options = {key: saved[key] for key in ("reasoning_effort", "max_output_tokens") if key in saved}
+        if llm.api == "openai" and not llm.api_base_url:
+            # The server's startup config may precede a change to the profile or its environment.
+            options["api_base_url"] = None
+        llm = replace(llm, **options)
         config = replace(config, llm=llm)
     return config
 

@@ -21,6 +21,7 @@ TEMPLATES = {
                   "api_key_env": "ANTHROPIC_API_KEY"},
     "claude_code": {"label": "Claude (Claude Code subscription)", "api": "claude_code", "model": "claude-opus-5-5",
                     "config_dir": "~/.claude"},
+    "codex": cfg.BUILTIN_PROVIDERS["providers"]["codex"],
 }
 
 

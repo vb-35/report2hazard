@@ -19,13 +19,14 @@
 <div class="actions"><span class="hint">Add:</span>
 <a class="button secondary" href="{{ url_for('provider_settings', new='openai') }}#editor">OpenAI-compatible service</a>
 <a class="button secondary" href="{{ url_for('provider_settings', new='anthropic') }}#editor">Claude API</a>
-<a class="button secondary" href="{{ url_for('provider_settings', new='claude_code') }}#editor">Claude Code subscription</a></div></div>
+<a class="button secondary" href="{{ url_for('provider_settings', new='claude_code') }}#editor">Claude Code subscription</a>
+<a class="button secondary" href="{{ url_for('provider_settings', new='codex') }}#editor">Codex subscription</a></div></div>
 <ul class="provider-list">
 {% for key, info in providers.items() %}{% set state = states[key] %}{% set source = sources[key] %}
 <li class="provider-card{% if editing and editing.id == key %} is-editing{% endif %}">
   <div class="provider-card__head">
     <div><h3>{{ info.label }}{% if key == default_id %} <span class="badge badge-default">Default</span>{% endif %}</h3>
-    <p class="provider-meta"><code>{{ key }}</code> · {{ {'openai': 'OpenAI-compatible API', 'anthropic': 'Claude API', 'claude_code': 'Claude Code CLI'}[info.api] }} · model <code>{{ info.model }}</code>
+    <p class="provider-meta"><code>{{ key }}</code> · {{ {'openai': 'OpenAI-compatible API', 'anthropic': 'Claude API', 'claude_code': 'Claude Code CLI', 'codex': 'Codex CLI'}[info.api] }} · model <code>{{ info.model }}</code>
     · {{ {'shared': 'shared file', 'local': 'this computer only', 'both': 'shared, changed on this computer'}[source] }}</p></div>
     <span class="badge {{ 'badge-ready' if state.ready else 'badge-missing' }}">{{ 'Ready' if state.ready else 'Not set up' }}</span>
   </div>
@@ -61,7 +62,7 @@
 <label>Id<input name="id" value="{{ editing.id }}" {% if not editing.is_new %}readonly{% endif %} required pattern="[a-z][a-z0-9_]*" placeholder="my_router">
 <small>Recorded in each run. Lowercase letters, digits and _.</small></label>
 <label>Name shown in the interface<input name="label" value="{{ editing.label }}" required></label>
-<label>API<select name="api" id="provider-api">{% for api in apis %}<option value="{{ api }}" {% if api == editing.api %}selected{% endif %}>{{ {'openai': 'OpenAI-compatible (vLLM, llama.cpp, Ollama, OpenAI, OpenRouter, Azure, …)', 'anthropic': 'Claude API (Anthropic Messages)', 'claude_code': 'Claude Code CLI (subscription sign-in)'}[api] }}</option>{% endfor %}</select></label>
+<label>API<select name="api" id="provider-api">{% for api in apis %}<option value="{{ api }}" {% if api == editing.api %}selected{% endif %}>{{ {'openai': 'OpenAI-compatible (vLLM, llama.cpp, Ollama, OpenAI, OpenRouter, Azure, …)', 'anthropic': 'Claude API (Anthropic Messages)', 'claude_code': 'Claude Code CLI (subscription sign-in)', 'codex': 'Codex CLI (subscription sign-in)'}[api] }}</option>{% endfor %}</select></label>
 <label>Default model<input name="model" value="{{ editing.model }}" required placeholder="the model ID the service expects"></label>
 <label class="wide">Other models offered as suggestions<textarea name="models" rows="3" placeholder="one per line">{{ editing.models | join('\n') }}</textarea></label>
 
@@ -71,7 +72,7 @@
 <label data-for="openai">Endpoint<select name="endpoint">{% for value in ['/chat/completions', '/responses'] %}<option {% if value == editing.endpoint %}selected{% endif %}>{{ value }}</option>{% endfor %}</select></label>
 <label data-for="openai">Service for requests with images<input name="vision_base_url" value="{{ editing.vision_base_url }}" placeholder="same as the service URL"></label>
 <label data-for="openai">Endpoint for requests with images<select name="vision_endpoint">{% for value in ['/responses', '/chat/completions'] %}<option {% if value == editing.vision_endpoint %}selected{% endif %}>{{ value }}</option>{% endfor %}</select></label>
-<label data-for="claude_code" class="wide">Claude Code configuration folder (holds the sign-in)<input name="config_dir" value="{{ editing.config_dir }}" placeholder="~/.claude"></label>
+<label data-for="claude_code codex" class="wide">CLI configuration folder (holds the sign-in)<input name="config_dir" value="{{ editing.config_dir }}" placeholder="CLI default"></label>
 
 <fieldset class="wide"><legend>Reasoning effort levels the service accepts</legend>
 {% for level in efforts %}<label class="checkbox inline"><input type="checkbox" name="efforts" value="{{ level }}" {% if level in editing.efforts %}checked{% endif %}>{{ level }}</label>{% endfor %}

@@ -206,16 +206,6 @@ def test_agent_dry_run_writes_prompt(monkeypatch, tmp_path):
         agent_launch.launch(a, "PROMPT")
 
 
-def _status_error(status, body):
-    import anthropic
-    try:
-        import httpx2 as httpx
-    except ImportError:
-        import httpx
-    response = httpx.Response(status, request=httpx.Request("POST", "https://api.anthropic.com/v1/messages"))
-    return anthropic.APIStatusError("failed", response=response, body=body)
-
-
 @pytest.mark.parametrize("status,body,retryable", [
     (200, {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}, True),  # mid-stream
     (200, {"type": "error", "error": {"type": "invalid_request_error", "message": "bad"}}, False),
@@ -223,18 +213,21 @@ def _status_error(status, body):
     (400, {"type": "error", "error": {"type": "invalid_request_error"}}, False),
     (429, None, True),
 ])
-def test_stream_and_http_errors_are_classified(status, body, retryable):
+def test_stream_and_http_errors_are_classified(monkeypatch, status, body, retryable):
+    from contextlib import closing
+    from io import BytesIO
+    from urllib.error import HTTPError
+
     from multi_hazard_pipeline.llm import _RequestError
 
-    transport = ap.AnthropicTransport.__new__(ap.AnthropicTransport)
-    transport._sdk_module = ap._sdk()
+    def fail(req, *, timeout):
+        payload = json.dumps(body).encode("utf-8")
+        if status == 200:
+            return closing(BytesIO(b"data: " + payload + b"\n\n"))
+        raise HTTPError(req.full_url, status, "failed", {}, BytesIO(payload))
 
-    class Failing:
-        def stream(self, **params):
-            raise _status_error(status, body)
-
-    client = SimpleNamespace(messages=Failing(), beta=SimpleNamespace(messages=Failing()))
-    transport._client = SimpleNamespace(with_options=lambda **kw: client)
+    monkeypatch.setattr(ap.request, "urlopen", fail)
+    transport = ap.AnthropicTransport("test-key")
     with pytest.raises(_RequestError) as caught:
         transport.send({"model": "claude-opus-5-5"}, timeout_seconds=5, request_error=_RequestError)
     assert caught.value.retryable is retryable
@@ -263,9 +256,9 @@ def test_workspace_header_is_sent_when_configured(monkeypatch):
     monkeypatch.setattr("multi_hazard_pipeline.config.setting_from_env",
                         lambda name: "wrkspc_123" if name == "ANTHROPIC_WORKSPACE_ID" else "")
     transport = ap.AnthropicTransport("sk-test")
-    assert transport._client.default_headers.get("anthropic-workspace-id") == "wrkspc_123"
+    assert transport._headers["anthropic-workspace-id"] == "wrkspc_123"
     monkeypatch.setattr("multi_hazard_pipeline.config.setting_from_env", lambda name: "")
-    assert "anthropic-workspace-id" not in ap.AnthropicTransport("sk-test")._client.default_headers
+    assert "anthropic-workspace-id" not in ap.AnthropicTransport("sk-test")._headers
 
 
 def test_claude_agent_uses_its_own_sign_in_not_an_api_key(monkeypatch, tmp_path):
@@ -474,7 +467,7 @@ def test_claude_code_transport_uses_the_sign_in_never_an_api_key(monkeypatch, tm
         assert answer == {"rows": [{"id": 1, "label": "x"}]}
         command, message, env = calls[0]
         assert "ANTHROPIC_API_KEY" not in env and env["CLAUDE_CONFIG_DIR"] == str(tmp_path)
-        assert command[command.index("--json-schema") + 1] == json.dumps(SCHEMA["schema"], separators=(",", ":"))
+        assert json.loads(command[command.index("--json-schema") + 1]) == ap.schema_for_claude(SCHEMA["schema"])
         assert command[command.index("--tools") + 1] == "" and command[command.index("--effort") + 1] == "high"
         assert message["message"]["content"][0]["type"] == "image"
         # A session that would bill an API key is refused.

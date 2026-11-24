@@ -20,6 +20,24 @@ CHECK_NAMES = (
 )
 
 
+def validate_evaluation(payload: Any, real_ids: set[int]) -> None:
+    """Apply a reported issue to its check before validating the evaluation."""
+    if isinstance(payload, dict) and payload.get("status") == "revision_required":
+        checks, issues = payload.get("checks"), payload.get("issues")
+        if isinstance(checks, dict) and isinstance(issues, list):
+            for issue in issues:
+                stage = issue.get("stage") if isinstance(issue, dict) else None
+                check = {"translation": "evidence_verified", "segmentation": "causal_chain_coherent",
+                         "categorization": "categories_valid"}.get(stage)
+                if check in checks:
+                    checks[check] = False
+    validate_review_payload(payload)
+    for issue in payload["issues"]:
+        unknown = set(issue["segment_ids"]) - real_ids
+        if unknown:
+            raise ValueError(f"evaluation cites unknown segment IDs: {sorted(unknown)}")
+
+
 def _issue(stage: str, segment_ids: list[int], code: str, message: str, action: str) -> dict[str, Any]:
     return {
         "stage": stage,
@@ -179,18 +197,7 @@ Do not flag a supported uncertainty label merely for being nonspecific. Keep sum
     projected, references = source_payload(source.get("chunks", []), language_prompt_context(source))
 
     def validate(payload: Any) -> None:
-        if isinstance(payload, dict) and payload.get("status") == "revision_required" and isinstance(payload.get("checks"), dict) and isinstance(payload.get("issues"), list):
-            for issue in payload["issues"]:
-                stage = issue.get("stage") if isinstance(issue, dict) else None
-                check = {"translation": "evidence_verified", "segmentation": "causal_chain_coherent", "categorization": "categories_valid"}.get(stage)
-                if check in payload["checks"]:
-                    payload["checks"][check] = False
-        validate_review_payload(payload)
-        real_ids = {row["segment"] for row in candidate["rows"]}
-        for issue in payload["issues"]:
-            unknown = set(issue["segment_ids"]) - real_ids
-            if unknown:
-                raise ValueError(f"evaluation cites unknown segment IDs: {sorted(unknown)}")
+        validate_evaluation(payload, {row["segment"] for row in candidate["rows"]})
 
     payload = client.complete_json(
         system_prompt=system_prompt,

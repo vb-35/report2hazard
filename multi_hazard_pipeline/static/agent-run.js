@@ -56,7 +56,8 @@ if (state) {
       li.append(Object.assign(document.createElement('time'), { textContent: (item.time || '').slice(11, 19) }), ` ${item.message}`);
       return li;
     }));
-    links(document.querySelector('#agent-downloads'), data.downloads, false);
+    const downloads = document.querySelector('#agent-downloads');
+    if (downloads) links(downloads, data.downloads, false);
     links(document.querySelector('#agent-logs'), data.logs, true);
     if (data.map_url) {
       const frame = document.querySelector('#agent-map');
@@ -66,7 +67,7 @@ if (state) {
       link.hidden = false;
       document.querySelector('#agent-no-map').hidden = true;
     }
-    if (busy.has(data.status)) {
+    if (data.busy) {
       setTimeout(refresh, 5000);
     } else if (document.querySelector('#stop-agent')) {
       window.location.reload(); // finished: show Compare and remove the stop button

@@ -16,7 +16,7 @@ from typing import Any
 from urllib import error, request
 from urllib.parse import urlsplit
 
-from .config import LLMConfig, effective_effort
+from .config import CLI_APIS, LLMConfig, effective_effort
 from .errors import PipelineError
 from .payloads import compact_json, model_payload
 
@@ -320,11 +320,10 @@ class ChatClient:
         repair: dict[str, str] | None = None,
         images: list[str] | None = None,
     ) -> str:
-        # Both Claude transports convert this chat payload themselves and attach images there.
-        anthropic = self.config.api in ("anthropic", "claude_code")
-        # The Anthropic transport converts this chat payload itself and attaches images there.
-        responses = not anthropic and self.config.text_endpoint.rstrip("/") == "/responses"
-        if images and not responses and not anthropic:
+        # Other transports adapt the chat payload and attach images themselves.
+        openai = self.config.api == "openai"
+        responses = openai and self.config.text_endpoint.rstrip("/") == "/responses"
+        if images and openai and not responses:
             raise _RequestError("image attachments require the /responses endpoint")
         payload = {
             "model": self.config.model,
@@ -335,7 +334,7 @@ class ChatClient:
             ],
         }
         if response_schema:
-            if not self.config.profile["strict_schema"] and not anthropic:
+            if not self.config.profile["strict_schema"] and openai:
                 # Services whose strict mode rejects the pipeline's schemas get them as guidance; answers are still
                 # validated against the full schema and repaired.
                 response_schema = {**response_schema, "strict": False}
@@ -346,7 +345,7 @@ class ChatClient:
         if effort is not None:
             payload["reasoning_effort"] = effort
         messages = payload["messages"]
-        if images and anthropic:
+        if images:
             _check_images(images)
         if responses:
             payload["input"] = payload.pop("messages")
@@ -359,7 +358,6 @@ class ChatClient:
             if "reasoning_effort" in payload:
                 payload["reasoning"] = {"effort": payload.pop("reasoning_effort")}
             if images:
-                _check_images(images)
                 messages[1]["content"] = [
                     {"type": "input_text", "text": messages[1]["content"]},
                     *({"type": "input_image", "image_url": url, "detail": "auto"} for url in images),
@@ -426,13 +424,12 @@ class ChatClient:
             message["content"] = json.dumps(restore_nulls(answer, schema["schema"]), ensure_ascii=False)
         return payload
 
-    def _post_claude_code(self, *, timeout_seconds: float | None, images: list[str] | None, **kwargs: Any) -> dict[str, Any]:
-        from .claude_code_provider import send
+    def _post_cli(self, *, timeout_seconds: float | None, images: list[str] | None, **kwargs: Any) -> dict[str, Any]:
+        from . import claude_code_provider, codex_provider
 
-        if images:
-            _check_images(images)
+        transport = claude_code_provider if self.config.api == "claude_code" else codex_provider
         chat = json.loads(self._request_body(images=images, **kwargs))
-        return send(chat, profile=self.config.profile, model=self.config.model,
+        return transport.send(chat, profile=self.config.profile, model=self.config.model,
                     effort=effective_effort(self.config.reasoning_effort, self.config.profile),
                     timeout_seconds=self.config.timeout_seconds if timeout_seconds is None else timeout_seconds,
                     max_output_tokens=self.config.max_output_tokens, images=images,
@@ -444,10 +441,10 @@ class ChatClient:
         timeout_seconds: float | None = None,
         images: list[str] | None = None,
     ) -> dict[str, Any]:
-        if self.config.api == "claude_code":
-            return self._post_claude_code(system_prompt=system_prompt, user_payload=user_payload,
-                                          response_schema=response_schema, repair=repair,
-                                          timeout_seconds=timeout_seconds, images=images)
+        if self.config.api in CLI_APIS:
+            return self._post_cli(system_prompt=system_prompt, user_payload=user_payload,
+                                  response_schema=response_schema, repair=repair,
+                                  timeout_seconds=timeout_seconds, images=images)
         if self.config.api == "anthropic":
             return self._post_anthropic(system_prompt=system_prompt, user_payload=user_payload,
                                         response_schema=response_schema, repair=repair,

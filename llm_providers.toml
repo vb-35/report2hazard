@@ -14,7 +14,8 @@
 # Profile settings:
 #   label            name shown in the interface
 #   api              "openai" for any OpenAI-compatible HTTP API (self-hosted vLLM/llama.cpp/Ollama routers, the OpenAI
-#                    API, OpenRouter, Azure OpenAI, ...) or "anthropic" for the Claude Messages API, or "claude_code" for the Claude Code CLI
+#                    API, OpenRouter, Azure OpenAI, ...), "anthropic" for the Claude Messages API, "claude_code" for
+#                    Claude Code, or "codex" for the Codex CLI
 #   model            default model ID; `models` lists other IDs offered as suggestions in the interface
 #   api_key_env      environment variable holding the API key (leave out for a local service without a key)
 #   base_url         service URL including the version path, e.g. https://api.openai.com/v1 ("openai" API only)
@@ -26,7 +27,7 @@
 #   strict_schema    false when the service's strict JSON-schema mode rejects the pipeline's schemas; answers are still
 #                    validated and repaired by the pipeline
 #   efforts          reasoning-effort levels the service accepts; a higher requested level uses the closest lower one
-#   config_dir       api = "claude_code" only: the Claude Code configuration folder holding the sign-in
+#   config_dir       folder holding the CLI sign-in for "claude_code" (CLAUDE_CONFIG_DIR) or "codex" (CODEX_HOME)
 
 default = "self_hosted"
 
@@ -70,12 +71,23 @@ efforts = ["low", "medium", "high", "xhigh"]
 
 # Claude through a Claude Code subscription instead of an API key (api = "claude_code"): each call runs the `claude`
 # CLI once, without tools, signed in with the account stored in config_dir (CLAUDE_CONFIG_DIR; default: ~/.claude).
-# Put such a profile in llm_providers.local.toml, since the folder is specific to one computer.
-# [providers.claude_subscription]
-# label = "Claude (Claude Code subscription)"
-# api = "claude_code"
-# model = "claude-opus-5-5"
+# Override the folder in llm_providers.local.toml if you signed in with a separate configuration folder.
+[providers.claude_code]
+label = "Claude Code subscription"
+api = "claude_code"
+model = "claude-opus-5-5"
+models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
 # config_dir = "~/.claude"
+
+# Codex through a ChatGPT subscription (api = "codex"): each call runs `codex exec` once with the CLI sign-in.
+# Sign in with ChatGPT using `codex login` and use a model available to your account.
+# Override config_dir in llm_providers.local.toml if you use a separate CODEX_HOME.
+[providers.codex]
+label = "Codex subscription"
+api = "codex"
+model = "gpt-6.2-sol"
+efforts = ["low", "medium", "high", "xhigh"]
+# config_dir = "~/.codex"
 
 # Any other OpenAI-compatible service, for example OpenRouter or a local server. Remove the leading "# " to use it.
 # [providers.openrouter]

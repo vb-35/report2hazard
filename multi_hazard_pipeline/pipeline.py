@@ -116,6 +116,7 @@ def build_manifest(
             "temperature": config.llm.temperature,
             "timeout_seconds": config.llm.timeout_seconds,
             "max_request_chars": config.llm.max_request_chars,
+            "max_output_tokens": config.llm.max_output_tokens,
         },
         "artifacts": artifact_paths(artifact_dir),
         "human_decision": None,
