@@ -132,7 +132,7 @@ class FakeModel:
                         "observation": "A red rectangle is visible.", "date_relevance": "unknown date",
                         "identification_method": "synthetic page; no geographic inference"}]
         else:
-            ans = {"status": "pass", "summary": "ok", "issues": []}
+            ans = {"status": "pass", "summary": "ok", "issues": [], "source_notes": []}
         validate(ans)
         return ans
 
@@ -276,7 +276,7 @@ class LocalizationStageTests(TestCase):
         model = FakeModel()
         with patch("multi_hazard_pipeline.agents.localization_vision.ReportImages", side_effect=AssertionError("must not render")):
             result = localize_run(self.pipe, self.pkg, client=model, vision=False, browser_check=False, log=lambda m: None)
-        self.assertEqual(result["status"], "delivered")
+        self.assertEqual(result["status"], "delivered", result.get("review_error"))
         self.assertFalse(any(r["images"] for r in model.requests))
 
     def test_rejects_unattached_visual_reference(self):
@@ -310,7 +310,7 @@ class LocalizationStageTests(TestCase):
                 answer = super().complete_json(validate=lambda a: None, **kwargs)
                 if kwargs["response_schema"]["name"] == "localization_frame":
                     answer["chainage_anchors"].append({"value": 4, "point": self.bridge, "page": 2,
-                                                       "quote": "erreichte die Testbrücke bei hm 4 und zerstörte das Gelinder"})
+                                                       "quote": "erreichte die Testbrücke bei hm 4 und beschädigte das Gelinder"})
                     self.errors = []
                     for self.attempt in (1, 2, 3):
                         try:
@@ -472,9 +472,9 @@ class LocalizationStageTests(TestCase):
                 sid = kwargs["user_payload"]["placement"]["segment"]
                 self.reviewed.append(sid)
                 if sid == "2" and self.reviewed.count("2") == 1:
-                    return {"status": "revision_required", "summary": "fix", "issues": [{"segment": "2", "part_id": "2a",
+                    return {"status": "revision_required", "summary": "fix", "source_notes": [], "issues": [{"segment": "2", "part_id": "2a",
                             "code": "quote_support", "message": "m", "suggested_action": "a"}]}
-                return {"status": "pass", "summary": "ok", "issues": []}
+                return {"status": "pass", "summary": "ok", "issues": [], "source_notes": []}
 
         model = OneIssue()
         res = localize_run(self.pipe, self.pkg, client=model, browser_check=False, log=lambda m: None)
@@ -482,6 +482,13 @@ class LocalizationStageTests(TestCase):
         self.assertEqual(model.reviewed, ["1", "2", "3", "2"])
         self.assertEqual(res["review"]["status"], "pass")
         self.assertEqual(len(res["review"]["summary"].splitlines()), 3)
+        # Resuming with unchanged placements reuses the saved reviews instead of calling the model again.
+        again = OneIssue()
+        again.reviewed = []
+        res = localize_run(self.pipe, self.pkg, client=again, browser_check=False, log=lambda m: None, resume=True)
+        self.assertEqual(again.reviewed, [])
+        self.assertEqual(res["status"], "delivered", res.get("build"))
+        self.assertEqual(res["review"]["status"], "pass")
 
 
 class RunPageTests(TestCase):
@@ -581,11 +588,14 @@ class VisionSourceTests(TestCase):
         from multi_hazard_pipeline.agents.localization_agent import Localizer, localize_run
 
         config = replace(DEFAULT_CONFIG, llm=replace(DEFAULT_CONFIG.llm, api_base_url="https://text.invalid/v1"))
-        with patch("multi_hazard_pipeline.llm.ChatClient.from_config") as client, patch.object(Localizer, "run_all", return_value={}):
+        from multi_hazard_pipeline.config import PROVIDERS
+
+        with patch("multi_hazard_pipeline.llm.ChatClient.from_config") as client, patch.object(Localizer, "run_all", return_value={}), \
+             patch.dict(PROVIDERS["self_hosted"], vision_base_url="http://vision.invalid/v1"):
             localize_run("unused", "package.json", config=config)
             llm = client.call_args.args[0]
             self.assertEqual((llm.api_base_url, llm.text_endpoint, llm.max_request_chars),
-                             ("http://llm.igf.oeaw.ac.at/v1", "/responses", 12_000_000))
+                             ("http://vision.invalid/v1", "/responses", 12_000_000))
             localize_run("unused", "package.json", config=config, vision=False)
             self.assertEqual(client.call_args.args[0].api_base_url, "https://text.invalid/v1")
             self.assertEqual(client.call_args.args[0].text_endpoint, "/chat/completions")

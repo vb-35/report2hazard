@@ -170,6 +170,52 @@ class QuoteTests(TestCase):
         self.assertFalse(resolve_quote(self.run, {"text": "Dieser Satz steht nicht im Bericht."})["verified"])
 
 
+class TolerantQuoteTests(TestCase):
+    """Quotations that are the report's wording up to text-layer and copying noise."""
+    PAGES = [
+        # Two side-by-side figure captions interleaved by the PDF text layer.
+        "Fotodokumentation\nAbbildung 67: Geschiebeablagerungsbecken der Bogensperre mit ca.\n"
+        "Abbildung 68: Ausfluss aus 7.000 m³ teilverfüllt (Quelle: WLV) Sperrenöffnung während des Ereignisses\n",
+        # A suspended hyphen lost in the text layer, and a typo in the report.
+        "Tiefenund Seitenerosion entlang des gesamten Grabenlaufes bis auf den anstehenden Fels.\n"
+        "Durch die Fluten wurde ein Nebengbäude des Sägewerkes bei hm 12 weggerissen.\n",
+    ]
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        _make_run(self.tmp)
+        write_json(self.tmp / "data_raw/report_text.json",
+                   [dict(pdf_page=i + 1, printed_page=i + 1, text=t) for i, t in enumerate(self.PAGES)])
+        self.run = Run(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_interleaved_caption_is_found_in_pieces(self):
+        q = resolve_quote(self.run, {"text": "Abbildung 67: Geschiebeablagerungsbecken der Bogensperre mit ca. 7.000 m³ "
+                                             "teilverfüllt (Quelle: WLV)", "pdf_page": 1})
+        self.assertTrue(q["verified"], q)
+        self.assertEqual((q["match"], q["fragments"]), ("fragments", 2))
+        self.assertIn("Bogensperre mit ca. … 7.000 m³ teilverfüllt", q["text"])
+
+    def test_suspended_hyphen_and_final_period(self):
+        q = resolve_quote(self.run, {"text": "Tiefen- und Seitenerosion entlang des gesamten Grabenlaufes."})
+        self.assertTrue(q["verified"], q)
+        self.assertEqual((q["match"], q["text"]), ("loose", "Tiefenund Seitenerosion entlang des gesamten Grabenlaufes"))
+
+    def test_corrected_typo_returns_the_report_wording(self):
+        q = resolve_quote(self.run, {"text": "Durch die Fluten wurde ein Nebengebäude des Sägewerkes bei hm 12 weggerissen."})
+        self.assertTrue(q["verified"], q)
+        self.assertEqual(q["match"], "approximate")
+        self.assertIn("Nebengbäude", q["text"])
+
+    def test_changed_numbers_or_words_are_not_accepted(self):
+        for text in ("Durch die Fluten wurde ein Nebengbäude des Sägewerkes bei hm 13 weggerissen.",
+                     "Abbildung 67: Geschiebeablagerungsbecken der Bogensperre mit ca. 9.000 m³ teilverfüllt",
+                     "Durch das Hochwasser wurde ein Wohnhaus des Ortes bei hm 12 zerstört."):
+            self.assertFalse(resolve_quote(self.run, {"text": text})["verified"], text)
+
+
 class BuildDeliverTests(TestCase):
     def setUp(self):
         from PIL import Image

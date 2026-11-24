@@ -40,3 +40,7 @@ Thumbs.db
 # Worked mapping answer keys must never sit where evaluated models can read them
 /tests/fixtures/*placements*.json
 /seigesbach_mapping_prompt_visual_evidence.txt
+
+# Model provider settings for this computer only
+/llm_providers.local.toml
+/llm_providers.local.toml.bak

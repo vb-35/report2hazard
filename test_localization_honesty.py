@@ -255,6 +255,22 @@ class HonestLocalizationTests(unittest.TestCase):
         self.assertNotIn("fit_area_ha", part["parameter"])
         self.assertEqual(part["report_area_ha"], 7.5)
 
+    def test_report_area_is_fitted_when_the_caller_allows_it(self):
+        from segment_mapping.templates import Compiler
+        facts = {"candidates": [dict(id="S1", kind="streams", layer="s", name="A", expr="s"),
+                                dict(id="C1", kind="catchment", layer="c", name="A", expr="c")]}
+        compiler = Compiler(facts, dict(main_stream="S1", catchment="C1", named_features=[]), {}, chainage=False)
+        answer = dict(method="reach_corridor", args=dict(from_point="mouth", to_point="source"), is_hypo=0, confidence="medium",
+                      reason_is_hypo="named limits", reason_confidence="stationing",
+                      parameter=dict(value=2, basis="assumption", report_area_ha=7.5, fit_report_area=False))
+        part = compiler.compile_part("1", "1a", answer, adjust=True, auto_fit=True)
+        self.assertEqual(part["parameter"]["fit_area_ha"], 7.5)
+        self.assertFalse(part["rule_5d"])  # the extent now rests on the report value, not an assumption
+        self.assertIn("Code adjustment: band height fitted to the report area of 7.5 ha", part["reason_confidence"])
+        # A band height the report states is kept.
+        stated = {**answer, "parameter": dict(value=12, basis="report_value", report_area_ha=7.5, fit_report_area=False)}
+        self.assertNotIn("fit_area_ha", compiler.compile_part("1", "1a", stated, adjust=True, auto_fit=True)["parameter"])
+
 
 class OutlineIntegrationTests(unittest.TestCase):
     def test_resume_fingerprint_includes_referenced_figure_metadata_and_image(self):
@@ -310,3 +326,26 @@ class OutlineIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewAndElevationRuleTests(unittest.TestCase):
+    def test_report_inconsistencies_become_notes_not_corrections(self):
+        from multi_hazard_pipeline.agents.localization_agent import split_source_notes
+        review = {"status": "revision_required", "summary": "s", "source_notes": [], "issues": [
+            {"segment": "6", "part_id": "6a", "code": "source_discrepancy", "message": "Legend says 2016, text 2015",
+             "suggested_action": "none"}]}
+        result = split_source_notes(review)
+        self.assertEqual((result["status"], result["issues"]), ("pass", []))
+        self.assertEqual(result["source_notes"][0]["note"], "Legend says 2016, text 2015")
+        review["issues"].append({"segment": "6", "part_id": "6b", "code": "missing_place", "message": "m", "suggested_action": "a"})
+        result = split_source_notes(review)
+        self.assertEqual((result["status"], len(result["issues"]), len(result["source_notes"])), ("revision_required", 1, 1))
+
+    def test_elevations_are_not_stations_or_distances(self):
+        from multi_hazard_pipeline.agents.localization_agent import elevation_misreads
+        part = {"args": {"from_point": "hm:15", "to_point": "hm:25", "max_dist_m": 1500},
+                "quotes": [{"text": "Anbrüche zwischen 1.500 und 2.500 m Seehöhe"}]}
+        self.assertEqual(len(elevation_misreads(part)), 3)
+        part["quotes"].append({"text": "Die Erosionsstrecke beginnt bei hm 15."})  # also a quoted station: not flagged
+        self.assertEqual([m.split("=")[0] for m in elevation_misreads(part)], ["args.to_point", "args.max_dist_m"])
+        self.assertEqual(elevation_misreads({"args": {"from_point": "hm:6"}, "quotes": [{"text": "bei hm 6 auf 1.200 m ü. A."}]}), [])

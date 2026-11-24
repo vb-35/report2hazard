@@ -24,7 +24,7 @@ def test_provider_defaults_and_switch(monkeypatch):
     openai = LLMConfig(provider="openai", api_base_url="http://router/v1")
     assert openai.model == "nvidia/Qwen3.8-27B-NVFP4" and openai.api_key_env_var == "TW_LLM_API_KEY"
     claude = openai.with_provider("anthropic")
-    assert (claude.provider, claude.model, claude.api_key_env_var) == ("anthropic", "claude-opus-5-5", "ANTHROPIC_API_KEY")
+    assert (claude.provider, claude.model, claude.api_key_env_var) == ("claude", "claude-opus-5-5", "ANTHROPIC_API_KEY")
     assert openai.with_provider("anthropic", "claude-sonnet-5-5").model == "claude-sonnet-5-5"
     assert openai.with_provider(None, "other").model == "other"
     assert claude.with_provider("openai").model == "nvidia/Qwen3.8-27B-NVFP4"
@@ -34,7 +34,7 @@ def test_provider_defaults_and_switch(monkeypatch):
 
 def test_provider_from_environment(monkeypatch):
     monkeypatch.setenv("TW_LLM_PROVIDER", "Anthropic")
-    assert LLMConfig().provider == "anthropic" and LLMConfig().model == "claude-opus-5-5"
+    assert LLMConfig().provider == "claude" and LLMConfig().model == "claude-opus-5-5"
 
 
 def test_anthropic_key_is_optional_but_openai_key_is_required(monkeypatch):
@@ -153,14 +153,14 @@ def test_chat_client_uses_anthropic_transport_with_repairs(monkeypatch, tmp_path
     assert len(sent) == 2 and sent[1]["messages"][-1]["role"] == "user"  # second call carried the repair turn
     timings = [json.loads(line) for line in client.timing_path.read_text(encoding="utf-8").splitlines()]
     assert [t["outcome"] for t in timings] == ["validation_error", "pass"]
-    assert timings[0]["provider"] == "anthropic" and timings[1]["usage"] == {"input_tokens": 10, "output_tokens": 5}
+    assert timings[0]["provider"] == "claude" and timings[1]["usage"] == {"input_tokens": 10, "output_tokens": 5}
 
 
 def test_from_config_needs_base_url_only_for_openai(monkeypatch):
     monkeypatch.setenv("TW_LLM_API_KEY", "k")
     with pytest.raises(PipelineError):
         ChatClient.from_config(LLMConfig(provider="openai", api_base_url=""))
-    assert ChatClient.from_config(LLMConfig(provider="anthropic", api_base_url="")).config.provider == "anthropic"
+    assert ChatClient.from_config(LLMConfig(provider="anthropic", api_base_url="")).config.provider == "claude"
 
 
 def test_default_config_keeps_self_hosted_provider(monkeypatch):
@@ -355,3 +355,132 @@ def test_too_complex_schema_is_described_in_the_prompt_instead(monkeypatch):
     transport._send = bad_request
     with pytest.raises(_RequestError):  # other 400s are not mistaken for schema limits
         transport.send(params, timeout_seconds=5, request_error=_RequestError, schema=other)
+
+
+# ------------------------------------------------------------------------------------- provider profiles (TOML)
+
+def test_repository_profiles_and_aliases():
+    from multi_hazard_pipeline.config import PROVIDERS, resolve_provider
+
+    assert {"self_hosted", "claude", "gpt"} <= set(PROVIDERS)
+    assert resolve_provider("openai") == "self_hosted" and resolve_provider("Anthropic") == "claude"
+    gpt = LLMConfig(provider="gpt", model="gpt-test")
+    assert (gpt.api, gpt.api_base_url, gpt.text_endpoint, gpt.api_key_env_var) == (
+        "openai", "https://api.openai.com/v1", "/responses", "OPENAI_API_KEY")
+    # Switching provider resets the service URL and endpoint to the new profile.
+    switched = LLMConfig(provider="self_hosted", api_base_url="http://router/v1").with_provider("gpt")
+    assert (switched.api_base_url, switched.text_endpoint) == ("https://api.openai.com/v1", "/responses")
+
+
+def test_local_file_adds_and_overrides_profiles(tmp_path):
+    from multi_hazard_pipeline.config import load_providers
+
+    main = tmp_path / "llm_providers.toml"
+    main.write_text('default = "a"\n[providers.a]\napi = "openai"\nmodel = "m"\nbase_url = "http://a/v1"\n', encoding="utf-8")
+    local = tmp_path / "llm_providers.local.toml"
+    local.write_text('default = "b"\n[providers.a]\nbase_url = "http://other/v1"\n'
+                     '[providers.b]\napi = "anthropic"\nmodel = "claude-x"\n', encoding="utf-8")
+    registry = load_providers(main, local)
+    assert registry["default"] == "b"
+    assert registry["providers"]["a"]["base_url"] == "http://other/v1" and registry["providers"]["a"]["model"] == "m"
+    assert registry["providers"]["b"]["label"] == "b"
+    for bad in ('[providers.a]\napi = "gemini"\nmodel = "m"\n', '[providers.a]\napi = "openai"\n',
+                '[providers.a]\napi = "openai"\nmodel = "m"\nbase_ulr = "typo"\n',
+                '[aliases]\nx = "missing"\n[providers.a]\nmodel = "m"\n'):
+        main.write_text(bad, encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_providers(main, None)
+
+
+def test_gpt_request_omits_temperature_relaxes_strict_schema_and_caps_effort():
+    config = LLMConfig(provider="gpt", model="gpt-test", reasoning_effort="max", max_output_tokens=500)
+    body = json.loads(ChatClient("k", config)._request_body(system_prompt="S", user_payload={"x": 1}, response_schema=SCHEMA))
+    assert "temperature" not in body and body["reasoning"] == {"effort": "xhigh"}
+    assert body["text"]["format"]["strict"] is False and body["max_output_tokens"] == 500
+    assert SCHEMA["strict"] is True  # the caller's schema is not modified
+    self_hosted = LLMConfig(provider="self_hosted", api_base_url="http://router/v1", reasoning_effort="max")
+    body = json.loads(ChatClient("k", self_hosted)._request_body(system_prompt="S", user_payload={}, response_schema=SCHEMA))
+    assert body["temperature"] == 0.0 and body["reasoning_effort"] == "max"
+    assert body["response_format"]["json_schema"]["strict"] is True
+
+
+def test_images_use_the_profile_vision_service(monkeypatch):
+    from multi_hazard_pipeline.config import PROVIDERS
+
+    monkeypatch.setitem(PROVIDERS["self_hosted"], "vision_base_url", "")
+    assert LLMConfig(provider="self_hosted", api_base_url="http://text/v1").for_images().api_base_url == "http://text/v1"
+    monkeypatch.setitem(PROVIDERS["self_hosted"], "vision_base_url", "http://vision.invalid/v1")
+    self_hosted = LLMConfig(provider="self_hosted", api_base_url="http://text/v1").for_images()
+    assert (self_hosted.api_base_url, self_hosted.text_endpoint) == ("http://vision.invalid/v1", "/responses")
+    assert LLMConfig(provider="gpt").for_images().api_base_url == "https://api.openai.com/v1"
+    assert LLMConfig(provider="self_hosted").for_images("http://custom/v1").api_base_url == "http://custom/v1"
+    claude = LLMConfig(provider="claude")
+    assert claude.for_images() is claude
+
+
+def test_provider_status_and_listing(monkeypatch, capsys):
+    from multi_hazard_pipeline import cli
+    from multi_hazard_pipeline.config import provider_status
+
+    values = {"TW_LLM_API_KEY": "k", "TW_LLM_API_BASE_URL": "http://router/v1"}
+    monkeypatch.setattr("multi_hazard_pipeline.config.setting_from_env", lambda name: values.get(name, ""))
+    assert provider_status("openai")["ready"] and provider_status("self_hosted")["base_url"] == "http://router/v1"
+    gpt = provider_status("gpt")
+    assert not gpt["ready"] and gpt["problems"] == ["OPENAI_API_KEY is not set"]
+    assert provider_status("claude")["ready"]  # an `ant` sign-in can replace the key
+    assert cli.main(["providers"]) == 0
+    out = capsys.readouterr().out
+    assert "* self_hosted" in out and "not set up: OPENAI_API_KEY is not set" in out
+
+
+def test_run_command_takes_the_provider(monkeypatch, tmp_path):
+    from multi_hazard_pipeline import cli
+
+    seen = {}
+    monkeypatch.setattr(cli, "run_pipeline", lambda i, o, config: seen.update(llm=config.llm) or {"status": "failed"})
+    assert cli.main(["run", str(tmp_path), str(tmp_path / "out"), "--provider", "gpt", "--model", "gpt-x",
+                     "--effort", "high"]) == 1
+    assert (seen["llm"].provider, seen["llm"].model, seen["llm"].reasoning_effort) == ("gpt", "gpt-x", "high")
+
+
+def test_claude_code_transport_uses_the_sign_in_never_an_api_key(monkeypatch, tmp_path):
+    import subprocess as sp
+    from multi_hazard_pipeline import claude_code_provider as cc
+    from multi_hazard_pipeline.config import reload_providers
+
+    local = tmp_path / "local.toml"
+    local.write_text('[providers.cc]\napi = "claude_code"\nmodel = "claude-test"\nconfig_dir = "' +
+                     str(tmp_path).replace("\\", "/") + '"\n', encoding="utf-8")
+    reload_providers(local=local)
+    try:
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "secret")
+        monkeypatch.setattr(cc, "executable", lambda: "claude")
+        calls = []
+
+        def fake_run(command, *, input, env, **kw):
+            calls.append((command, json.loads(input), env))
+            init = {"type": "system", "subtype": "init", "apiKeySource": "none", "model": "claude-test"}
+            result = {"type": "result", "subtype": "success", "is_error": False, "result": "",
+                      "structured_output": {"rows": [{"id": 1, "label": "x"}]}, "usage": {"output_tokens": 3}}
+            return sp.CompletedProcess(command, 0, json.dumps(init) + "\n" + json.dumps(result) + "\n", "")
+
+        monkeypatch.setattr(cc.subprocess, "run", fake_run)
+        config = LLMConfig(provider="cc", reasoning_effort="high")
+        client = ChatClient.from_config(config)
+        assert client.api_key == ""
+        image = "data:image/png;base64,AAAA"
+        answer = client.complete_json(system_prompt="Task", user_payload={"x": 1}, validate=lambda a: None,
+                                      response_schema=SCHEMA, images=[image])
+        assert answer == {"rows": [{"id": 1, "label": "x"}]}
+        command, message, env = calls[0]
+        assert "ANTHROPIC_API_KEY" not in env and env["CLAUDE_CONFIG_DIR"] == str(tmp_path)
+        assert command[command.index("--json-schema") + 1] == json.dumps(SCHEMA["schema"], separators=(",", ":"))
+        assert command[command.index("--tools") + 1] == "" and command[command.index("--effort") + 1] == "high"
+        assert message["message"]["content"][0]["type"] == "image"
+        # A session that would bill an API key is refused.
+        monkeypatch.setattr(cc.subprocess, "run", lambda command, **kw: sp.CompletedProcess(
+            command, 0, json.dumps({"type": "system", "subtype": "init", "apiKeySource": "ANTHROPIC_API_KEY"}) + "\n", ""))
+        with pytest.raises(PipelineError, match="API key"):
+            client.complete_json(system_prompt="Task", user_payload={}, validate=lambda a: None, response_schema=SCHEMA)
+    finally:
+        reload_providers()

@@ -88,11 +88,21 @@ The Swiss Glyssibach, Rotlauibach and Trachtbach reports hold almost no location
 evaluation and future runs. 13 of the 24 open review issues were review artifacts (fixed 2026-11-06: rule 5d values
 synced into the answer; review fields no longer cut at 500 characters).
 
-- [ ] **Figure captions fail quote verification in evidence linking.** Firschnitzbach 33 (deposition behind the
+- [x] **Figure captions fail quote verification in evidence linking.** Done 2026-11-23: the PDF text layer interleaves
+  side-by-side captions ("...Bogensperre mit ca. / Abbildung 68: Ausfluss aus 7.000 m³ teilverfüllt..."). `resolve_quote`
+  now falls back to (1) a loose match ignoring hyphens, ellipses and final punctuation, also across a page break;
+  (2) up to 4 in-order pieces on one page, each >= 12 characters, gaps <= 400; (3) near-identical wording (similarity
+  >= 0.95) with identical numbers. Quotes >= 30 characters only; the stored text is the report wording and `match`
+  records the tier. 10 of the 11 quotes dropped as "not verified" in local runs now verify (typos the model corrected,
+  `Tiefen- und` vs `Tiefenund`, a final period); the last one has a running header glued into the next page's line.
+  Table 15 (dam stations) still needs a check in the next Firschnitzbach run. Original note: Firschnitzbach 33 (deposition behind the
   arch dam) stayed unresolved: its three "Abbildung 67-69" captions naming the Bogensperre were dropped as "quote not
   verified", and table 15 with the dam stations (hm 18.18/18.38) was never linked. Check `resolve_quote` against
   caption text (spacing, hyphenation, captions only in `report_captions.json`).
-- [ ] **Fit reported areas automatically.** The model sets `report_area_ha` but not `fit_report_area`, so the
+- [x] **Fit reported areas automatically.** Done 2026-11-23: when exactly one reach_corridor/valley_floor part carries
+  `report_area_ha` and the report gives no band height (`basis` is not `report_value`), code fits the band to the area
+  (`compile_part(..., auto_fit=True)`) and notes it as a Code adjustment; if the area is out of reach for the limits,
+  the model's own height is kept. Confirm on Schnannerbach 26, Schallerbach 15 and Seigesbach in the next run. Original note: The model sets `report_area_ha` but not `fit_report_area`, so the
   assumed band height gives areas far from the report: Schnannerbach 26 (11.9 ha mapped / 2.73 ha reported),
   Schallerbach 15 (14.75 / 8 ha), Seigesbach (2.5 / 7.5 ha). Consider fitting when the report area and the reach
   limits both come from the report.
@@ -118,9 +128,14 @@ Runs in `tatzelwurm:~/report2hazard/results/*__2026-11-06_12-0*` (batch files in
   failed in the frame call: the model wrote "linksufriger Zuflinger bei hm 18,3" three times for the report's
   "Zubrin- ger". Quote errors now show the closest report wording, and an anchor whose quote still fails on the
   last attempt is dropped with a note instead of failing the run.
-- [ ] **Source discrepancies keep a run in revision.** Seigesbach figure 71's legend says "Ereignis vom 7. und 8. Juni
+- [x] **Source discrepancies keep a run in revision.** Done 2026-11-23: the review answer has `source_notes` for
+  contradictions inside the report; issues coded `source_discrepancy` (and similar) are moved there too. Notes are shown
+  as warnings on the localization page and never trigger corrections or `revision_required`. Original note: Seigesbach figure 71's legend says "Ereignis vom 7. und 8. Juni
   2016"; the report says 7.6.2015. The reviewer flags it on every part citing the figure, but placement cannot fix it.
   Consider recording such report inconsistencies as notes rather than open issues.
-- [ ] **Real placement misses flagged by review:** Schallerbach 17 (Grieß, Elis and B 188 deposition not mapped),
+- [ ] **Real placement misses flagged by review** (new checks 2026-11-23, confirm in the next run): elevations quoted as
+  Seehöhe / m ü. A. that reappear as hm stations or distances are rejected at placement (Seigesbach 6a); the review
+  gets deterministic checks for quoted hm stations outside the mapped main-stream reach (Maierhofgraben 41) and for
+  places, roads and bridges named in the quotes but used by no part (Schallerbach 17). Original note: Schallerbach 17 (Grieß, Elis and B 188 deposition not mapped),
   Maierhofgraben 41 (reach ends at hm 24, report says at least hm 28), Seigesbach 6a (contour heights 1500–2500 m read
   as distances from the mouth).

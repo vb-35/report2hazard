@@ -18,7 +18,7 @@ Verified on Windows with Python 3.13.9 and the Lingua 2.1.1 Windows wheel. Offli
 
 ## Easy interface (Windows)
 
-Before processing reports, set `TW_LLM_API_BASE_URL` in your Windows user environment to your provider's API base URL (including its API version path). The app reads the saved Windows user setting if the launcher's inherited environment lacks it. Restart an already-running interface after changing the setting. The text pipeline has no bundled service address; selected-image analysis and vision-assisted localization default to the tested IGF vision service. Browsing existing results does not require this setting.
+Before processing reports, set `TW_LLM_API_BASE_URL` in your Windows user environment to your provider's API base URL (including its API version path). The app reads the saved Windows user setting if the launcher's inherited environment lacks it. Restart an already-running interface after changing the setting. No service address is bundled: requests with images go to the same service unless the profile sets `vision_base_url` (see *Choosing the model provider*). Browsing existing results does not require this setting.
 
 Requires Python 3.11 or newer. From the project folder, create an environment and install dependencies:
 
@@ -63,19 +63,34 @@ python -m multi_hazard_pipeline run INPUT_DIR results
 
 ### Choosing the model provider
 
-`TW_LLM_PROVIDER` selects the provider for every model call (extraction, review, splitting, localization):
+All model services are defined in one file, [`llm_providers.toml`](llm_providers.toml). Each profile gives the protocol (`openai` for any OpenAI-compatible API, `anthropic` for the Claude Messages API), the default model, the service URL and the name of the environment variable that holds the API key. Keys are never written to the file. Settings for one computer only go in `llm_providers.local.toml` (same layout, ignored by git); a profile there with the same id completes or overrides the shared one. Keep institution-specific services (an internal GPU router, a team subscription) there so the shared file stays generic, for example:
 
-| `TW_LLM_PROVIDER` | Service | Credentials | Default model |
-| --- | --- | --- | --- |
-| `openai` (default) | the self-hosted OpenAI-compatible router at `TW_LLM_API_BASE_URL` | `TW_LLM_API_KEY` | `nvidia/Qwen3.8-27B-NVFP4` |
-| `anthropic` | the Claude API (Messages) | `ANTHROPIC_API_KEY` | `claude-opus-5-5` |
-
-```powershell
-$env:TW_LLM_PROVIDER = "anthropic"
-$env:ANTHROPIC_API_KEY = "..."
+```toml
+[providers.self_hosted]
+label = "Our GPU router"
+base_url = "https://llm.example.org/v1"
+vision_base_url = "https://vision.example.org/v1"
 ```
 
-`localize` and `analyze-image` also take `--provider` and `--model`; the interface forms have provider, model and effort fields. With Claude, `reasoning_effort` is sent as the effort level (default `medium`) and the shared request context is prompt-cached.
+| Provider | Service | Key variable | Default model |
+| --- | --- | --- | --- |
+| `self_hosted` (default) | Your own OpenAI-compatible router at `TW_LLM_API_BASE_URL` (images too, unless `vision_base_url` is set) | `TW_LLM_API_KEY` | `nvidia/Qwen3.8-27B-NVFP4` |
+| `claude` | Claude API (Messages) | `ANTHROPIC_API_KEY` (or an `ant auth login` profile) | `claude-opus-5-5` |
+| `gpt` | OpenAI API (Responses) | `OPENAI_API_KEY` | `gpt-6.1` (check the IDs your account offers) |
+
+To add another service (OpenRouter, Azure OpenAI, a local vLLM or Ollama server), copy a profile in the file and change its URL, key variable and model. Older runs recorded `openai` and `anthropic`; these remain aliases of `self_hosted` and `claude`.
+
+In the interface, **Settings › Model providers** shows each provider's status and lets you add or edit profiles, make one the default, test the connection, and enter an API key for the current session. It writes only to `llm_providers.local.toml`; for a shared profile it stores just the settings you changed, and *Restore shared settings* undoes them. Changes apply to new runs without a restart.
+
+Choose the provider per run:
+
+- **Interface:** the start form's *Model* section lists every provider and says whether it is set up (key present, service URL known). The launcher asks only for the default provider's key.
+- **Command line:** every command that calls a model takes `--provider`, `--model` and `--effort`, for example `python -m multi_hazard_pipeline run INPUT_DIR results --provider claude --model claude-sonnet-5-5`.
+- **Default for all runs:** `$env:TW_LLM_PROVIDER = "gpt"`, or `default` in `llm_providers.toml`.
+
+Check the setup with `python -m multi_hazard_pipeline providers`; `providers --test gpt` sends one small request and reports the error if the connection fails.
+
+Requested reasoning effort is sent as given unless the profile's `efforts` list is narrower; then the closest lower level is used (for example `max` becomes `xhigh` for `gpt`). Profiles for reasoning models set `send_temperature = false`. `strict_schema = false` sends the JSON schemas as guidance when a service's strict mode rejects them; every answer is still validated and repaired by the pipeline. With Claude, the shared request context is prompt-cached.
 
 The legacy two-argument form remains valid. A passing candidate stops at `awaiting_human_review`; it is not yet a success or approved export.
 
@@ -92,7 +107,7 @@ Exit codes are 0 approved, 1 failed, 2 invalid command usage, 3 awaiting human r
 
 ## Selected images and PDF pages
 
-Use `analyze-image` to ask a question about a PNG, JPEG, WebP, or explicitly selected PDF pages. It uses `http://llm.igf.oeaw.ac.at/v1/responses`, the default Qwen3.8 model, and your existing `TW_LLM_API_KEY`. Override the service with `--api-base-url` (include `/v1`, not `/responses`) or the model with `--model`.
+Use `analyze-image` to ask a question about a PNG, JPEG, WebP, or explicitly selected PDF pages. It uses the provider's vision service (`vision_base_url`, else its service URL) with the `/responses` endpoint, the provider's model and key. Override the service with `--api-base-url` (include `/v1`, not `/responses`) or the model with `--model`.
 
 ```powershell
 .\.venv\Scripts\python.exe -m multi_hazard_pipeline analyze-image "report.pdf" --pages 2,5 --question "What does the map show about sediment deposition?" --output "analysis.json"
@@ -220,7 +235,7 @@ All local outputs belong in `results/`, which is excluded by `.gitignore`. The l
 
 The smoke check uses synthetic inputs and temporary outputs. `check_example.py` is an optional local integration check requiring `results/inputs/tmp_single_input/Schnannerbach_extract1.docx` and a live API key; it replaces `results/example_check` when run.
 
-Processing with the default provider requires `TW_LLM_API_BASE_URL` and `TW_LLM_API_KEY` in the environment before starting the application (see *Choosing the model provider* for the Claude API). Use a compatible chat-completions service; the client appends `/chat/completions` to the base URL. Configure the model in `multi_hazard_pipeline/config.py`. 
+Processing with the default provider requires `TW_LLM_API_BASE_URL` and `TW_LLM_API_KEY` in the environment before starting the application (see *Choosing the model provider* for the Claude API). Use a compatible chat-completions service; the client appends `/chat/completions` to the base URL. Configure providers and models in `llm_providers.toml`. 
 
 ## GIS placement of segments (`segment_mapping`)
 
@@ -234,7 +249,7 @@ python -m multi_hazard_pipeline localize RUN_DIR --package package.json
 python -m multi_hazard_pipeline localize RUN_DIR --package package.json --resume
 ```
 
-Localization uses `http://llm.igf.oeaw.ac.at/v1/responses`, the configured model and existing `TW_LLM_API_KEY`. Override with `--api-base-url` or `--model`. Use `--text-only` to disable pictures and use the configured text API. Missing or unreadable report files/pages are logged and the available text evidence is retained; API failures are reported rather than silently changing modes.
+Localization uses the provider's vision service (`vision_base_url`, else its service URL) with the `/responses` endpoint, the configured model and key. Override with `--api-base-url` or `--model`. Use `--text-only` to disable pictures and use the configured text API. Missing or unreadable report files/pages are logged and the available text evidence is retained; API failures are reported rather than silently changing modes.
 
 Vision mode sends the extracted text together with the figures and photos embedded in the report PDF (not pictures of whole pages), each with its page and the captions on that page. The frame, segment and correction calls receive up to eight figures from their evidence pages and the neighboring pages; the self-review receives only the figures the answer cites. Logos repeated on several pages are skipped, and captioned figures drawn as vector graphics are listed as not seen. Source PDFs must remain at the manifest's input paths; duplicate filenames across inputs are skipped as ambiguous.
 

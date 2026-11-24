@@ -157,11 +157,21 @@ class Compiler:
         raise TemplateError(f"the spatial package has no '{role}' layer")
 
     # ------------------------------------------------------------------ parts
-    def compile_part(self, seg_id: str, part_id: str, ans: dict, adjust: bool = False) -> dict:
+    def compile_part(self, seg_id: str, part_id: str, ans: dict, adjust: bool = False, auto_fit: bool = False) -> dict:
         """Compile one model part. With adjust=True, confidences above what the rules allow are lowered to the highest
-        allowed level and the change is recorded in reason_confidence, instead of raising for a model repair."""
+        allowed level and the change is recorded in reason_confidence, instead of raising for a model repair.
+
+        auto_fit=True fits a reach_corridor/valley_floor band to its report_area_ha when the model gave the report area
+        but did not ask for the fit and the report gives no band height (otherwise an assumed height maps an area far
+        from the reported one). The caller decides that the area belongs to this part alone."""
         m = ans["method"]
         adjusted: list[str] = []
+        par = ans.get("parameter") or {}
+        if (auto_fit and par.get("report_area_ha") and not par.get("fit_report_area")
+                and par.get("basis") != "report_value" and m in ("reach_corridor", "valley_floor")):
+            ans = {**ans, "parameter": {**par, "fit_report_area": True}}
+            adjusted.append(f"band height fitted to the report area of {par['report_area_ha']} ha instead of an assumed "
+                            "height (the report gives the area, not the height)")
 
         def lower(message: str, field: str, value: str, why: str) -> str:
             if not adjust:

@@ -35,7 +35,7 @@
 <div class="progress-row"><progress id="localization-progress" max="{{ state.total or 1 }}" value="{{ state.processed }}"></progress>
 <span id="localization-counters">{{ state.processed }} of {{ state.total }} segment decisions saved · {{ state.model_calls }} model calls</span></div>
 <p id="localization-connection" class="warning" role="status" hidden></p>
-<div id="localization-issues" role="status"></div>
+<details id="localization-issues-panel" hidden><summary>Warnings and review <span id="localization-issue-count"></span></summary><div id="localization-issues" role="status"></div></details>
 <details><summary>Processing log</summary><ol id="localization-log" class="localization-log"></ol></details>
 </section>
 <section class="panel upload-panel page-section" aria-labelledby="results-heading">
@@ -43,7 +43,9 @@
 <p class="hint">Location and boundary confidence are independent. An unresolved segment has no geometry. Review these spatial results before using them.</p>
 <p id="localization-output-notice" role="status"></p>
 <iframe id="localization-map" title="Localized segments map" sandbox="allow-scripts allow-downloads" loading="lazy" hidden></iframe>
+<details id="localization-results-panel"><summary>Segment results <span id="localization-result-count"></span></summary>
 <div class="localization-table"><table><thead><tr><th>Segment</th><th>Outcome</th><th>Precision</th><th>Event confidence</th><th>Location confidence</th><th>Boundary confidence</th><th>Reason</th></tr></thead><tbody id="localization-results"></tbody></table></div>
+</details>
 <h3 class="downloads-heading">Downloads</h3>
 <div id="localization-downloads" class="actions"></div>
 </section>

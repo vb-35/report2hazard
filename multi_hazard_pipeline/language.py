@@ -36,7 +36,13 @@ def recorded_language_config(config: PipelineConfig, manifest: dict[str, Any]) -
     config = replace(config, **{name: saved[name] for name in LANGUAGE_SETTINGS if name in saved})
     if saved.get("llm_provider"):
         # Corrections and edits keep the provider, model and effort the run started with.
-        llm = config.llm.with_provider(saved["llm_provider"], saved.get("llm_model"))
+        try:
+            llm = config.llm.with_provider(saved["llm_provider"], saved.get("llm_model"))
+        except ValueError as exc:
+            from .errors import PipelineError
+
+            raise PipelineError(f"This run used the model provider {saved['llm_provider']!r}, which llm_providers.toml "
+                                f"no longer defines: add it back to correct this run. ({exc})") from exc
         if "reasoning_effort" in saved:
             llm = replace(llm, reasoning_effort=saved["reasoning_effort"])
         config = replace(config, llm=llm)

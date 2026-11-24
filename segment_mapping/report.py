@@ -254,9 +254,9 @@ def _squash(text: str) -> str:
 class _Compact:
     """Whitespace- and quote-mark-free view of a normalized string with index mapping back to it."""
 
-    def __init__(self, norm: str):
+    def __init__(self, norm: str, skip: str = '"'):
         self.norm = norm
-        self.pos = [i for i, c in enumerate(norm) if not c.isspace() and c != '"']
+        self.pos = [i for i, c in enumerate(norm) if not c.isspace() and c not in skip]
         self.s = "".join(norm[i] for i in self.pos)
 
     def find(self, needle: str, start: int = 0) -> int:
@@ -369,8 +369,119 @@ def resolve_quote(run: Run, q: dict | str) -> dict:
         if span:
             return dict(text=joined.slice(*span), pdf_page=p1["pdf_page"], pdf_page_end=p2["pdf_page"],
                         printed_page=p1["printed_page"], printed_page_end=p2["printed_page"], verified=True, page_hint_ok=True)
+    if q.get("text"):
+        found = _tolerant_match(run, q["text"], want)
+        if found:
+            return found
     return dict(text=q.get("text") or f"{q.get('start')} … {q.get('end')}", verified=False,
                 pdf_page=want, printed_page=run.printed(want) if want else None)
+
+
+# Tolerant quote matching. A quotation that is not a contiguous copy of the text layer is still accepted when it is
+# the report's wording up to layout and copying noise; the returned text is then the report's wording, never the
+# model's, and "match" records how it was found.
+_LOOSE_SKIP = '"-'  # quote marks and every hyphen: "Tiefen- und" is "Tiefenund" in many text layers
+_ELLIPSIS = re.compile(r"…|(?<!\.)\.\.\.(?!\.)")
+FRAGMENT_MIN_CHARS = 12  # each piece of an interleaved quotation (compact characters)
+FRAGMENT_MAX_PARTS = 4
+FRAGMENT_MAX_GAP = 400  # compact characters of other text allowed between two pieces
+APPROXIMATE_MIN_RATIO = 0.95
+TOLERANT_MIN_CHARS = 30  # shorter quotations must match exactly
+
+
+def _loose_views(run: Run):
+    cache = getattr(run, "_loose_views", None)
+    if cache is None:
+        cache = [(p, _Compact(_soft(_normalize(p["text"])), skip=_LOOSE_SKIP)) for p, *_ in _page_views(run)]
+        run._loose_views = cache
+    return cache
+
+
+def _loose_needle(text: str) -> str:
+    text = _ELLIPSIS.sub(" ", _soft(_normalize(text)))
+    text = re.sub(r"^[\s.,;:!?]+|[\s.,;:!?]+$", "", text)  # sentence punctuation the text layer may have elsewhere
+    return re.sub(r"[\s" + re.escape(_LOOSE_SKIP) + r"]+", "", text)
+
+
+def _numbers(text: str) -> list[str]:
+    return sorted(re.findall(r"\d+", text))
+
+
+def _fragments(s: str, needle: str) -> list[tuple[int, int]] | None:
+    """In-order pieces of `needle` in `s` with short gaps between them (text of two figure captions or two columns
+    interleaved by the PDF text layer). Each piece is at least FRAGMENT_MIN_CHARS long."""
+    k = FRAGMENT_MIN_CHARS
+    if len(needle) < 2 * k:
+        return None
+    start = s.find(needle[:k])
+    tried = 0
+    while start >= 0 and tried < 20:
+        tried += 1
+        length = k
+        while start + length < len(s) and length < len(needle) and s[start + length] == needle[length]:
+            length += 1
+        spans, i, pos = [(start, start + length)], length, start + length
+        while i < len(needle) and len(spans) < FRAGMENT_MAX_PARTS:
+            rest = len(needle) - i
+            low = min(k, rest)
+            if s.find(needle[i:i + low], pos, pos + FRAGMENT_MAX_GAP + low) < 0:
+                break
+            high = rest
+            while low < high:  # longest piece starting within the allowed gap
+                mid = (low + high + 1) // 2
+                if s.find(needle[i:i + mid], pos, pos + FRAGMENT_MAX_GAP + mid) >= 0:
+                    low = mid
+                else:
+                    high = mid - 1
+            a = s.find(needle[i:i + low], pos, pos + FRAGMENT_MAX_GAP + low)
+            spans.append((a, a + low))
+            i, pos = i + low, a + low
+        if i == len(needle):
+            return spans
+        start = s.find(needle[:k], start + 1)
+    return None
+
+
+def _tolerant_match(run: Run, text: str, want: int | None) -> dict | None:
+    needle = _loose_needle(text)
+    if len(needle) < TOLERANT_MIN_CHARS:
+        return None
+    views = _loose_views(run)
+    order = [v for v in views if want is None or v[0]["pdf_page"] == want] + [v for v in views if want is not None and v[0]["pdf_page"] != want]
+
+    def found(p, wording, match, **extra):
+        return dict(text=wording, pdf_page=p["pdf_page"], printed_page=p["printed_page"], verified=True,
+                    page_hint_ok=(want is None or p["pdf_page"] == want), match=match, **extra)
+
+    # 1. Contiguous once hyphens, ellipses and final punctuation are ignored.
+    for p, view in order:
+        a = view.s.find(needle)
+        if a >= 0:
+            return found(p, view.slice(a, a + len(needle)), "loose")
+    # ... also across a page break, without running headers/footers and page-number lines.
+    pages = _page_views(run)
+    for (p1, _, s1, _a), (p2, _, s2, _b) in zip(pages, pages[1:]):
+        if want is not None and want not in (p1["pdf_page"], p2["pdf_page"]):
+            continue
+        tail = re.sub(r"\s*\b(?:Seite|Page|Pagina|S\.)\s*\d{1,4}\s*$", "", s1, flags=re.I)
+        joined = _Compact(_soft(tail + " " + s2), skip=_LOOSE_SKIP)
+        a = joined.s.find(needle)
+        if a >= 0:
+            return found(p1, joined.slice(a, a + len(needle)), "loose", pdf_page_end=p2["pdf_page"],
+                         printed_page_end=p2["printed_page"])
+    # 2. Interleaved pieces on one page (side-by-side captions, columns, a date stamp inside a sentence).
+    for p, view in order:
+        spans = _fragments(view.s, needle)
+        if spans:
+            return found(p, " … ".join(view.slice(a, b) for a, b in spans), "fragments", fragments=len(spans))
+    # 3. Near-identical wording (a typo the model silently corrected, one changed word), with identical numbers.
+    near = closest_passage(run, text, want, min_ratio=APPROXIMATE_MIN_RATIO)
+    if near is None and want is not None:
+        near = closest_passage(run, text, None, min_ratio=APPROXIMATE_MIN_RATIO)
+    if near and _numbers(near["text"]) == _numbers(text):
+        page = next(p for p, *_ in _page_views(run) if p["pdf_page"] == near["pdf_page"])
+        return found(page, near["text"], "approximate", similarity=near["ratio"])
+    return None
 
 
 def caption_for(run: Run, figure: str, kind_hint: str | None = None) -> dict | None:

@@ -16,7 +16,7 @@ from typing import Any
 from urllib import error, request
 from urllib.parse import urlsplit
 
-from .config import LLMConfig
+from .config import LLMConfig, effective_effort
 from .errors import PipelineError
 from .payloads import compact_json, model_payload
 
@@ -143,8 +143,11 @@ class ChatClient:
 
     @classmethod
     def from_config(cls, config: LLMConfig) -> "ChatClient":
-        if config.provider == "openai" and not config.api_base_url:
-            raise PipelineError("missing required environment variable TW_LLM_API_BASE_URL")
+        if config.api == "openai" and not config.api_base_url:
+            env = config.profile["base_url_env"]
+            raise PipelineError(f"provider {config.provider!r} has no service URL: "
+                                + (f"set the environment variable {env} or " if env else "set ")
+                                + "base_url in llm_providers.toml")
         return cls(api_key=config.api_key_from_env(), config=config)
 
     def complete_json(
@@ -317,25 +320,31 @@ class ChatClient:
         repair: dict[str, str] | None = None,
         images: list[str] | None = None,
     ) -> str:
-        anthropic = self.config.provider == "anthropic"
+        # Both Claude transports convert this chat payload themselves and attach images there.
+        anthropic = self.config.api in ("anthropic", "claude_code")
         # The Anthropic transport converts this chat payload itself and attaches images there.
         responses = not anthropic and self.config.text_endpoint.rstrip("/") == "/responses"
         if images and not responses and not anthropic:
             raise _RequestError("image attachments require the /responses endpoint")
         payload = {
             "model": self.config.model,
-            "temperature": self.config.temperature,
+            **({"temperature": self.config.temperature} if self.config.profile["send_temperature"] else {}),
             "messages": [
                 {"role": "system", "content": system_prompt + "\n\n" + JSON_ESCAPING_RULE},
                 {"role": "user", "content": compact_json(model_payload(user_payload))},
             ],
         }
         if response_schema:
+            if not self.config.profile["strict_schema"] and not anthropic:
+                # Services whose strict mode rejects the pipeline's schemas get them as guidance; answers are still
+                # validated against the full schema and repaired.
+                response_schema = {**response_schema, "strict": False}
             payload["response_format"] = {"type": "json_schema", "json_schema": response_schema}
         if self.config.max_output_tokens:
             payload["max_tokens"] = self.config.max_output_tokens
-        if self.config.reasoning_effort is not None:
-            payload["reasoning_effort"] = self.config.reasoning_effort
+        effort = effective_effort(self.config.reasoning_effort, self.config.profile)
+        if effort is not None:
+            payload["reasoning_effort"] = effort
         messages = payload["messages"]
         if images and anthropic:
             _check_images(images)
@@ -399,7 +408,8 @@ class ChatClient:
         if not self.config.model.strip():
             raise _RequestError("chat request configuration error: model must be non-empty")
         chat = json.loads(self._request_body(images=images, **kwargs))
-        params = request_params(chat, model=self.config.model, effort=self.config.reasoning_effort, images=images)
+        params = request_params(chat, model=self.config.model, images=images,
+                                effort=effective_effort(self.config.reasoning_effort, self.config.profile))
         if getattr(self, "_anthropic", None) is None:
             self._anthropic = AnthropicTransport(self.api_key)
         schema = kwargs.get("response_schema")
@@ -416,13 +426,29 @@ class ChatClient:
             message["content"] = json.dumps(restore_nulls(answer, schema["schema"]), ensure_ascii=False)
         return payload
 
+    def _post_claude_code(self, *, timeout_seconds: float | None, images: list[str] | None, **kwargs: Any) -> dict[str, Any]:
+        from .claude_code_provider import send
+
+        if images:
+            _check_images(images)
+        chat = json.loads(self._request_body(images=images, **kwargs))
+        return send(chat, profile=self.config.profile, model=self.config.model,
+                    effort=effective_effort(self.config.reasoning_effort, self.config.profile),
+                    timeout_seconds=self.config.timeout_seconds if timeout_seconds is None else timeout_seconds,
+                    max_output_tokens=self.config.max_output_tokens, images=images,
+                    schema=kwargs.get("response_schema"), request_error=_RequestError)
+
     def _post(
         self, *, system_prompt: str, user_payload: Any, response_schema: dict[str, Any] | None,
         repair: dict[str, str] | None = None,
         timeout_seconds: float | None = None,
         images: list[str] | None = None,
     ) -> dict[str, Any]:
-        if self.config.provider == "anthropic":
+        if self.config.api == "claude_code":
+            return self._post_claude_code(system_prompt=system_prompt, user_payload=user_payload,
+                                          response_schema=response_schema, repair=repair,
+                                          timeout_seconds=timeout_seconds, images=images)
+        if self.config.api == "anthropic":
             return self._post_anthropic(system_prompt=system_prompt, user_payload=user_payload,
                                         response_schema=response_schema, repair=repair,
                                         timeout_seconds=timeout_seconds, images=images)
@@ -432,7 +458,7 @@ class ChatClient:
             if address.scheme not in {"http", "https"} or not address.hostname:
                 raise ValueError("API URL must use HTTP(S) and include a host")
             address.port  # Validate malformed ports before entering the retry loop.
-            if not self.api_key.strip() or not self.config.model.strip():
+            if (self.config.api_key_env_var and not self.api_key.strip()) or not self.config.model.strip():
                 raise ValueError("API key and model must be non-empty")
             if self.config.timeout_seconds <= 0 or self.config.max_request_chars < 1:
                 raise ValueError("timeout and request-size limit must be positive")
@@ -445,7 +471,7 @@ class ChatClient:
             data=body.encode("utf-8"),
             method="POST",
             headers={
-                "Authorization": f"Bearer {self.api_key}",
+                **({"Authorization": f"Bearer {self.api_key}"} if self.api_key.strip() else {}),
                 "Content-Type": "application/json",
             },
         )
@@ -471,3 +497,14 @@ class ChatClient:
             raise _RequestError(f"chat completion request failed: {exc.reason}", retryable=retryable) from exc
         except (TimeoutError, ConnectionError, IncompleteRead) as exc:
             raise _RequestError(f"chat completion request failed: {exc}", retryable=True) from exc
+
+
+def check_connection(llm: LLMConfig, timeout_seconds: int = 120) -> Any:
+    """Send one small structured request; returns the parsed answer or raises the provider's error."""
+    from dataclasses import replace
+
+    schema = {"name": "connection_test", "strict": True, "schema": {
+        "type": "object", "additionalProperties": False, "required": ["ok"], "properties": {"ok": {"type": "boolean"}}}}
+    return ChatClient.from_config(replace(llm, retries=1, timeout_seconds=timeout_seconds)).complete_json(
+        system_prompt='Connection test. Return the JSON object {"ok": true}.', user_payload={"test": True},
+        validate=lambda answer: None, response_schema=schema)

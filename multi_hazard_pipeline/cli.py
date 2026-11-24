@@ -6,9 +6,9 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 
-from .config import DEFAULT_CONFIG, PROVIDERS
+from .config import DEFAULT_CONFIG, EFFORT_LEVELS, llm_from_choices, provider_choices
 from .human_review import approve_run, reject_run, request_correction
-from .llm import ChatClient
+from .llm import ChatClient, check_connection
 from .pipeline import run_pipeline
 from .splitter import split_event_reports
 
@@ -22,22 +22,39 @@ EXIT_CODES = {
 }
 
 
+COMMANDS = {"run", "split", "approve", "reject", "correct", "serve", "localize", "analyze-image", "providers"}
+
+
+def add_model_options(command: argparse.ArgumentParser) -> None:
+    """--provider/--model/--effort for every command that calls a model (profiles: llm_providers.toml)."""
+    command.add_argument("--provider", choices=provider_choices(),
+                         help="model provider profile from llm_providers.toml (default: TW_LLM_PROVIDER or the file's "
+                              "default); list them with: python -m multi_hazard_pipeline providers")
+    command.add_argument("--model", help="model (default: the provider's default model)")
+    command.add_argument("--effort", choices=EFFORT_LEVELS, help="reasoning effort (default: medium)")
+
+
 def parser() -> argparse.ArgumentParser:
     command = argparse.ArgumentParser(prog="python -m multi_hazard_pipeline")
     subcommands = command.add_subparsers(dest="command", required=True)
     run = subcommands.add_parser("run", help="run through whole-report self-evaluation")
     run.add_argument("input_dir")
     run.add_argument("output_dir", nargs="?", default="results")
+    add_model_options(run)
     split = subcommands.add_parser("split", help="split a PDF collection into event-report PDFs")
     split.add_argument("input_pdf")
     split.add_argument("output_dir", nargs="?", default="results/split")
+    add_model_options(split)
+    providers = subcommands.add_parser("providers", help="list the model providers and whether each is set up")
+    providers.add_argument("--test", metavar="PROVIDER", nargs="?", const="", default=None,
+                           help="also send one small request to this provider (default: the default provider)")
+    providers.add_argument("--model", help="model to test (default: the provider's default model)")
     vision = subcommands.add_parser("analyze-image", help="analyze an image or selected PDF pages using vision")
     vision.add_argument("input_file")
     vision.add_argument("--pages", help="1-based PDF page numbers, comma-separated; required for PDFs (up to 8)")
     vision.add_argument("--question", default="Describe the visible hazard processes, figures and map evidence.")
-    vision.add_argument("--provider", choices=tuple(PROVIDERS), help="model provider (default: TW_LLM_PROVIDER or openai)")
-    vision.add_argument("--api-base-url", default="http://llm.igf.oeaw.ac.at/v1", help="OpenAI-compatible provider only")
-    vision.add_argument("--model", help="model (default: the provider's default model)")
+    add_model_options(vision)
+    vision.add_argument("--api-base-url", help="OpenAI-compatible providers only: override the profile's vision service")
     vision.add_argument("--max-dimension", type=int, default=1600, help="longest image side in pixels (256-4096)")
     vision.add_argument("--max-output-tokens", type=int, default=4096, help="includes reasoning tokens")
     vision.add_argument("--output", help="save JSON to a new file; otherwise print JSON")
@@ -62,12 +79,9 @@ def parser() -> argparse.ArgumentParser:
     localize.add_argument("--no-review", action="store_true", help="skip the self-review call")
     localize.add_argument("--no-browser", action="store_true", help="skip the headless browser map check")
     localize.add_argument("--text-only", action="store_true", help="disable report images and use the configured text API")
-    localize.add_argument("--provider", choices=tuple(PROVIDERS),
-                          help="model provider: openai = self-hosted OpenAI-compatible service, anthropic = Claude API "
-                               "(default: TW_LLM_PROVIDER or openai)")
-    localize.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), help="reasoning effort (default: medium)")
-    localize.add_argument("--api-base-url", help="override the OpenAI-compatible service (vision default: http://llm.igf.oeaw.ac.at/v1)")
-    localize.add_argument("--model", help="override the localization model")
+    add_model_options(localize)
+    localize.add_argument("--api-base-url", help="OpenAI-compatible providers only: override the profile's service "
+                                                 "(with images: its vision service)")
     localize.add_argument("--resume", action="store_true", help="resume saved placements when inputs/settings match; existing outputs are preserved")
     localize.add_argument("--allow-network", action="store_true", help="allow bounded model-requested public GIS acquisition from configured providers")
     localize.add_argument("--figure-manifest", help="reviewed georeferenced report outline candidates (JSON)")
@@ -82,9 +96,18 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     raw = list(argv) if argv is not None else sys.argv[1:]
-    if len(raw) == 2 and raw[0] not in {"run", "split", "approve", "reject", "correct", "serve", "localize", "analyze-image"}:
+    if len(raw) == 2 and raw[0] not in COMMANDS:
         raw = ["run", *raw]
     args = parser().parse_args(raw)
+    if args.command == "providers":
+        return list_providers(args.test, args.model)
+    if args.command in ("run", "split"):
+        try:
+            llm = llm_from_choices(DEFAULT_CONFIG.llm, args.provider, args.model, args.effort)
+        except Exception as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        config = replace(DEFAULT_CONFIG, llm=llm)
     if args.command == "analyze-image":
         from .vision import analyze_image
 
@@ -94,8 +117,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.output and Path(args.output).exists():
                 raise ValueError("output already exists; choose a new file")
             pages = [int(page.strip()) for page in args.pages.split(",")] if args.pages is not None else None
-            config = replace(DEFAULT_CONFIG.llm.with_provider(args.provider, args.model), api_base_url=args.api_base_url,
-                             text_endpoint="/responses", max_output_tokens=args.max_output_tokens,
+            llm = llm_from_choices(DEFAULT_CONFIG.llm, args.provider, args.model, args.effort)
+            config = replace(llm.for_images(args.api_base_url), max_output_tokens=args.max_output_tokens,
                              max_request_chars=12_000_000)
             result = analyze_image(ChatClient.from_config(config), Path(args.input_file),
                                    question=args.question, pages=pages, max_dimension=args.max_dimension)
@@ -111,13 +134,13 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
     elif args.command == "run":
-        result = run_pipeline(args.input_dir, args.output_dir)
+        result = run_pipeline(args.input_dir, args.output_dir, config)
     elif args.command == "split":
         try:
             paths = split_event_reports(
                 Path(args.input_pdf),
                 Path(args.output_dir),
-                ChatClient.from_config(DEFAULT_CONFIG.llm),
+                ChatClient.from_config(config.llm),
             )
         except Exception as exc:
             print(str(exc), file=sys.stderr)
@@ -169,3 +192,36 @@ def main(argv: list[str] | None = None) -> int:
         if human_path.exists():
             print(f"Human review: {human_path}")
     return EXIT_CODES.get(result.get("status"), 1)
+
+
+def list_providers(test: str | None = None, model: str | None = None) -> int:
+    """Print every provider profile with what is missing; with --test, send one small structured request."""
+    from .config import PROVIDERS, provider_from_env, provider_status, resolve_provider
+
+    try:
+        default = resolve_provider(provider_from_env())
+    except ValueError as exc:
+        print(f"TW_LLM_PROVIDER: {exc}", file=sys.stderr)
+        default = next(iter(PROVIDERS))
+    for key in PROVIDERS:
+        status = provider_status(key)
+        mark = "ready" if status["ready"] else "not set up: " + "; ".join(status["problems"])
+        print(f"{'*' if key == default else ' '} {key:<14} {status['label']} ({status['api']} API, model {status['model']})")
+        print(f"    {mark}" + "".join(f"; {note}" for note in status["notes"])
+              + (f"; service {status['base_url']}" if status["base_url"] else ""))
+    print("* default provider. Profiles: llm_providers.toml (and llm_providers.local.toml for this computer).")
+    if test is None:
+        return 0
+    try:
+        key = resolve_provider(test or default)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    llm = DEFAULT_CONFIG.llm.with_provider(key, model)
+    try:
+        answer = check_connection(llm)
+    except Exception as exc:
+        print(f"\nTest of {key} ({llm.model}) failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"\nTest of {key} ({llm.model}) succeeded: {answer}")
+    return 0

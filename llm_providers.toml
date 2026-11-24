@@ -1,0 +1,93 @@
+# Model providers: every service the pipeline can call, in one place.
+#
+# Choose a provider per run in the interface (Model provider list) or on the command line with --provider <id>.
+# Without a choice, runs use TW_LLM_PROVIDER, else `default` below.
+# Check what is set up:   python -m multi_hazard_pipeline providers
+# Send one test request:  python -m multi_hazard_pipeline providers --test gpt
+#
+# API keys are never written here: each profile names the environment variable that holds its key
+# (Windows: Settings > System > About > Advanced system settings > Environment Variables, then restart the interface;
+# the interface launcher also asks for the default provider's key if it is missing).
+# Settings for this computer only (another service URL, a private profile) go in llm_providers.local.toml next to
+# this file, using the same layout; git ignores it. TW_LLM_PROVIDERS_FILE can point to a different main file.
+#
+# Profile settings:
+#   label            name shown in the interface
+#   api              "openai" for any OpenAI-compatible HTTP API (self-hosted vLLM/llama.cpp/Ollama routers, the OpenAI
+#                    API, OpenRouter, Azure OpenAI, ...) or "anthropic" for the Claude Messages API, or "claude_code" for the Claude Code CLI
+#   model            default model ID; `models` lists other IDs offered as suggestions in the interface
+#   api_key_env      environment variable holding the API key (leave out for a local service without a key)
+#   base_url         service URL including the version path, e.g. https://api.openai.com/v1 ("openai" API only)
+#   base_url_env     environment variable that, when set, overrides base_url
+#   endpoint         "/chat/completions" (default) or "/responses"
+#   vision_base_url  service used for requests with report images (default: base_url)
+#   vision_endpoint  endpoint for requests with images (default "/responses")
+#   send_temperature false for models that reject a temperature (reasoning models)
+#   strict_schema    false when the service's strict JSON-schema mode rejects the pipeline's schemas; answers are still
+#                    validated and repaired by the pipeline
+#   efforts          reasoning-effort levels the service accepts; a higher requested level uses the closest lower one
+#   config_dir       api = "claude_code" only: the Claude Code configuration folder holding the sign-in
+
+default = "self_hosted"
+
+# Names recorded in runs made before this file existed.
+[aliases]
+openai = "self_hosted"
+anthropic = "claude"
+
+# Your own OpenAI-compatible router (vLLM, llama.cpp, Ollama, LiteLLM, ...). Set its URL in TW_LLM_API_BASE_URL
+# (or base_url in llm_providers.local.toml) and the model ID it serves; add vision_base_url there if images go to
+# another service.
+[providers.self_hosted]
+label = "Self-hosted router (OpenAI-compatible)"
+api = "openai"
+model = "nvidia/Qwen3.8-27B-NVFP4"
+models = ["nvidia/Qwen3.8-27B-NVFP4", "google/gemma-4-31B-it"]
+api_key_env = "TW_LLM_API_KEY"
+base_url_env = "TW_LLM_API_BASE_URL"
+endpoint = "/chat/completions"
+
+[providers.claude]
+label = "Claude (Anthropic API)"
+api = "anthropic"
+model = "claude-opus-5-5"
+models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
+api_key_env = "ANTHROPIC_API_KEY"
+
+[providers.gpt]
+label = "GPT (OpenAI API)"
+api = "openai"
+# Check the exact model IDs your OpenAI account offers (platform.openai.com > Models) and set them here.
+model = "gpt-6.1"
+models = ["gpt-6.1", "gpt-6"]
+api_key_env = "OPENAI_API_KEY"
+base_url = "https://api.openai.com/v1"
+endpoint = "/responses"
+vision_endpoint = "/responses"
+send_temperature = false
+strict_schema = false
+efforts = ["low", "medium", "high", "xhigh"]
+
+# Claude through a Claude Code subscription instead of an API key (api = "claude_code"): each call runs the `claude`
+# CLI once, without tools, signed in with the account stored in config_dir (CLAUDE_CONFIG_DIR; default: ~/.claude).
+# Put such a profile in llm_providers.local.toml, since the folder is specific to one computer.
+# [providers.claude_subscription]
+# label = "Claude (Claude Code subscription)"
+# api = "claude_code"
+# model = "claude-opus-5-5"
+# config_dir = "~/.claude"
+
+# Any other OpenAI-compatible service, for example OpenRouter or a local server. Remove the leading "# " to use it.
+# [providers.openrouter]
+# label = "OpenRouter"
+# api = "openai"
+# model = "qwen/qwen3.8-27b"
+# api_key_env = "OPENROUTER_API_KEY"
+# base_url = "https://openrouter.ai/api/v1"
+# strict_schema = false
+#
+# [providers.local]
+# label = "Local server (no key)"
+# api = "openai"
+# model = "qwen3.8-27b"
+# base_url = "http://127.0.0.1:8000/v1"

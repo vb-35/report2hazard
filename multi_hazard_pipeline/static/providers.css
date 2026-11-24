@@ -1,0 +1,23 @@
+/* Settings > Model providers */
+.provider-list { display: grid; gap: .75rem; margin: 1rem 0 0; padding: 0; list-style: none; }
+.provider-card { padding: .85rem 1rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.provider-card.is-editing { border-color: var(--slate); box-shadow: inset 3px 0 0 var(--slate); }
+.provider-card__head { display: flex; justify-content: space-between; align-items: flex-start; gap: .75rem; }
+.provider-card h3 { margin: 0; font-size: 1rem; }
+.provider-meta, .provider-status { margin: .3rem 0 0; color: var(--ink-soft); font-size: .82rem; overflow-wrap: anywhere; }
+.provider-problem { color: var(--red); font-weight: 650; }
+.badge-ready { --state: var(--green); }
+.badge-missing { --state: var(--red); }
+.badge-default { --state: var(--slate); margin-left: .35rem; vertical-align: middle; }
+.provider-actions { justify-content: flex-start; margin-top: .65rem; }
+.inline-form { display: inline; margin: 0; }
+.session-key { margin-top: .6rem; font-size: .84rem; }
+.key-form { display: flex; align-items: end; gap: .6rem; flex-wrap: wrap; }
+.key-form label { flex: 1 1 16rem; margin-bottom: 0; }
+.provider-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 1rem; }
+.provider-grid .wide { grid-column: 1 / -1; }
+.provider-grid label small { font-weight: 400; }
+.provider-grid .checkbox { gap: .45rem; font-weight: 500; }
+.provider-grid .checkbox.inline { display: inline-flex; margin-right: 1rem; }
+.provider-grid [hidden] { display: none; }
+@media (max-width: 640px) { .provider-grid { grid-template-columns: 1fr; } .provider-card__head { flex-direction: column; } }

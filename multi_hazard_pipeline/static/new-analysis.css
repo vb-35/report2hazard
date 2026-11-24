@@ -87,4 +87,5 @@
 .agent-page .download-list { margin: .25rem 0 1rem; padding-left: 1.1rem; }
 .agent-page .agent-log:empty::before { content: "No activity yet."; color: var(--na-muted); }
 .model-options .provider-key { display: inline; }
+.model-options .provider-key[hidden] { display: none; }
 @media (max-width: 720px) { .agent-page .layer-row { grid-template-columns: 1fr; } }

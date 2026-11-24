@@ -43,10 +43,10 @@
     </label>
     <p class="selected-files hint" id="selected-files" aria-live="polite">No files selected</p>
     <p class="hint upload-guidance">Multiple files are supported when they belong to the same report.</p>
-    <details class="advanced-input"><summary>Model: {{ llm_providers[default_provider].label }} · {{ provider_models[default_provider] }} (change)</summary>
-      <div class="details-body">{% set settings = {} %}{% include "_model_options.html" %}
-      <p class="hint">Corrections and edits of this report later use the same provider and model.</p></div>
-    </details>
+    <fieldset class="option-group model-choice"><legend>Model</legend>
+      {% set settings = {} %}{% include "_model_options.html" %}
+      <p class="hint">Corrections and edits of this report later use the same provider and model.</p>
+    </fieldset>
     <details class="advanced-input"><summary>Advanced: use an existing folder</summary>
       <div class="details-body"><label>Existing input directory
         <input type="text" name="input_dir" placeholder="C:\reports\one-report" autocomplete="off">

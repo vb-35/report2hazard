@@ -25,9 +25,16 @@
       ...Object.entries(info.processing_failures || {}).map(([id, error]) => `Segment ${id}: ${error}`),
       ...(info.review?.issues || []).map(issue => `Review: ${issue.message || JSON.stringify(issue)}`)
     ].filter(Boolean);
-    const warnings = [...(info.build?.warnings || []), ...(info.validation?.warnings || [])];
+    const warnings = [...(info.build?.warnings || []), ...(info.validation?.warnings || []),
+      ...(info.review?.source_notes || []).map(note => `Report inconsistency (segment ${note.segment}${note.part_id ? ', ' + note.part_id : ''}): ${note.note}`)];
     $('#localization-issues').replaceChildren(...errors.map(text => { const p = node('p', text); p.className = 'error'; return p; }),
       ...warnings.map(text => { const p = node('p', text); p.className = 'warning'; return p; }));
+    // Collapsed by default; the summary shows the counts, and polling keeps whatever the user opened.
+    $('#localization-issues-panel').hidden = !errors.length && !warnings.length;
+    const plural = (n, word) => n ? `${n} ${word}${n > 1 ? 's' : ''}` : '';
+    const issueCount = $('#localization-issue-count');
+    issueCount.textContent = `(${[plural(errors.length, 'error'), plural(warnings.length, 'warning')].filter(Boolean).join(', ')})`;
+    issueCount.className = errors.length ? 'error' : 'warning';
     $('#localization-log').replaceChildren(...(info.log || []).map(item => node('li', `${new Date(item.time).toLocaleTimeString()} · ${item.message}`)));
     $('#localization-downloads').replaceChildren(...state.downloads.map(file => {
       const a = node('a', file.label); a.href = file.url; a.className = 'button secondary'; return a;
@@ -39,6 +46,7 @@
       ['seg_id', 'localization_status', 'precision', 'event_confidence', 'location_confidence', 'boundary_confidence', 'reason'].forEach(key => tr.append(node('td', label(row[key] ?? '—'))));
       return tr;
     }));
+    $('#localization-result-count').textContent = `(${state.results.length} segment${state.results.length === 1 ? '' : 's'})`;
     const map = $('#localization-map'), link = $('#localization-map-link');
     map.hidden = link.hidden = !state.map_url;
     if (state.map_url) {

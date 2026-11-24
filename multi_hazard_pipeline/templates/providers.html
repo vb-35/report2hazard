@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% block title %}Model providers · Multi-hazard review{% endblock %}
+{% block styles %}<link rel="stylesheet" href="{{ url_for('static', filename='new-analysis.css') }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='providers.css') }}">{% endblock %}
+{% block body_class %}index-page providers-page{% endblock %}
+{% block content %}
+<header class="analysis-heading">
+  <p class="eyebrow">Settings</p>
+  <h1>Model providers</h1>
+  <p>Every model service the pipeline can call. Changes made here are saved for this computer only, in
+  <code>{{ local_file.name }}</code>, which git ignores. The shared <code>{{ shared_file.name }}</code> that comes with
+  the code is never changed. API keys are never written to a file.</p>
+</header>
+{% if message %}<p class="message {{ 'error' if kind == 'error' else 'success' }}" role="status">{{ message }}</p>{% endif %}
+{% if env_default %}<p class="message warning" role="note">TW_LLM_PROVIDER is set to <code>{{ env_default }}</code> on this computer; it decides which provider is preselected for new runs.</p>{% endif %}
+
+<section class="panel upload-panel page-section" aria-labelledby="list-heading">
+<div class="section-heading"><h2 id="list-heading">Providers</h2>
+<div class="actions"><span class="hint">Add:</span>
+<a class="button secondary" href="{{ url_for('provider_settings', new='openai') }}#editor">OpenAI-compatible service</a>
+<a class="button secondary" href="{{ url_for('provider_settings', new='anthropic') }}#editor">Claude API</a>
+<a class="button secondary" href="{{ url_for('provider_settings', new='claude_code') }}#editor">Claude Code subscription</a></div></div>
+<ul class="provider-list">
+{% for key, info in providers.items() %}{% set state = states[key] %}{% set source = sources[key] %}
+<li class="provider-card{% if editing and editing.id == key %} is-editing{% endif %}">
+  <div class="provider-card__head">
+    <div><h3>{{ info.label }}{% if key == default_id %} <span class="badge badge-default">Default</span>{% endif %}</h3>
+    <p class="provider-meta"><code>{{ key }}</code> · {{ {'openai': 'OpenAI-compatible API', 'anthropic': 'Claude API', 'claude_code': 'Claude Code CLI'}[info.api] }} · model <code>{{ info.model }}</code>
+    · {{ {'shared': 'shared file', 'local': 'this computer only', 'both': 'shared, changed on this computer'}[source] }}</p></div>
+    <span class="badge {{ 'badge-ready' if state.ready else 'badge-missing' }}">{{ 'Ready' if state.ready else 'Not set up' }}</span>
+  </div>
+  <p class="provider-status">{% if state.base_url %}Service <code>{{ state.base_url }}</code>{% if info.vision_base_url %}; images <code>{{ info.vision_base_url }}</code>{% endif %}. {% endif %}
+  {% if state.problems %}<span class="provider-problem">{{ state.problems | join('; ') }}.</span>{% endif %}
+  {% for note in state.notes %}{{ note }}. {% endfor %}
+  {% if state.key_env and state.key_set %}Key found in <code>{{ state.key_env }}</code>.{% endif %}</p>
+  <div class="actions provider-actions">
+    <a class="button secondary" href="{{ url_for('provider_settings', edit=key) }}#editor">Edit</a>
+    <form method="post" action="{{ url_for('test_provider', key=key) }}" class="inline-form" data-busy="Testing…"><button class="button secondary" type="submit">Test connection</button></form>
+    {% if key != default_id %}<form method="post" action="{{ url_for('make_default_provider', key=key) }}" class="inline-form"><button class="button secondary" type="submit">Make default</button></form>{% endif %}
+    {% if source == 'local' %}<form method="post" action="{{ url_for('remove_provider', key=key) }}" class="inline-form" data-confirm="Remove {{ info.label }} from this computer?"><button class="quiet-danger" type="submit">Remove</button></form>
+    {% elif source == 'both' %}<form method="post" action="{{ url_for('remove_provider', key=key) }}" class="inline-form" data-confirm="Undo this computer's changes to {{ info.label }}?"><button class="button secondary" type="submit">Restore shared settings</button></form>{% endif %}
+  </div>
+  {% if state.key_env %}<details class="session-key"><summary>{{ 'Replace' if state.key_set else 'Enter' }} the API key for this session</summary>
+  <form method="post" action="{{ url_for('set_session_key', key=key) }}" class="key-form">
+  <label>{{ state.key_env }}<input type="password" name="api_key" autocomplete="off" spellcheck="false"></label>
+  <button class="button" type="submit">Use for this session</button></form>
+  <p class="hint">Kept in memory until the interface stops. To keep a key, set the Windows user environment variable <code>{{ state.key_env }}</code> (Settings › System › About › Advanced system settings › Environment Variables).</p></details>{% endif %}
+</li>
+{% endfor %}
+</ul>
+</section>
+
+{% if editing %}
+<section id="editor" class="panel upload-panel page-section form-section" aria-labelledby="editor-heading">
+<h2 id="editor-heading">{{ 'New provider' if editing.is_new else 'Edit ' ~ editing.label }}</h2>
+{% if error %}<p class="message error" role="alert">{{ error }}</p>{% endif %}
+{% if not editing.is_new and sources[editing.id] != 'local' %}<p class="hint">This profile comes from the shared file. Only the settings you change are saved, for this computer; use <em>Restore shared settings</em> to undo them.</p>{% endif %}
+<form method="post" action="{{ url_for('save_provider') }}" class="provider-form" data-api="{{ editing.api }}">
+<input type="hidden" name="is_new" value="{{ '1' if editing.is_new else '0' }}">
+<div class="provider-grid">
+<label>Id<input name="id" value="{{ editing.id }}" {% if not editing.is_new %}readonly{% endif %} required pattern="[a-z][a-z0-9_]*" placeholder="my_router">
+<small>Recorded in each run. Lowercase letters, digits and _.</small></label>
+<label>Name shown in the interface<input name="label" value="{{ editing.label }}" required></label>
+<label>API<select name="api" id="provider-api">{% for api in apis %}<option value="{{ api }}" {% if api == editing.api %}selected{% endif %}>{{ {'openai': 'OpenAI-compatible (vLLM, llama.cpp, Ollama, OpenAI, OpenRouter, Azure, …)', 'anthropic': 'Claude API (Anthropic Messages)', 'claude_code': 'Claude Code CLI (subscription sign-in)'}[api] }}</option>{% endfor %}</select></label>
+<label>Default model<input name="model" value="{{ editing.model }}" required placeholder="the model ID the service expects"></label>
+<label class="wide">Other models offered as suggestions<textarea name="models" rows="3" placeholder="one per line">{{ editing.models | join('\n') }}</textarea></label>
+
+<label data-for="openai">Service URL<input name="base_url" value="{{ editing.base_url }}" placeholder="https://llm.example.org/v1"><small>Include the version path (…/v1).</small></label>
+<label data-for="openai">…or take the URL from this environment variable<input name="base_url_env" value="{{ editing.base_url_env }}" placeholder="TW_LLM_API_BASE_URL"><small>Used when set; overrides the URL above.</small></label>
+<label data-for="openai anthropic">Environment variable holding the API key<input name="api_key_env" value="{{ editing.api_key_env }}" placeholder="leave empty for a service without a key"></label>
+<label data-for="openai">Endpoint<select name="endpoint">{% for value in ['/chat/completions', '/responses'] %}<option {% if value == editing.endpoint %}selected{% endif %}>{{ value }}</option>{% endfor %}</select></label>
+<label data-for="openai">Service for requests with images<input name="vision_base_url" value="{{ editing.vision_base_url }}" placeholder="same as the service URL"></label>
+<label data-for="openai">Endpoint for requests with images<select name="vision_endpoint">{% for value in ['/responses', '/chat/completions'] %}<option {% if value == editing.vision_endpoint %}selected{% endif %}>{{ value }}</option>{% endfor %}</select></label>
+<label data-for="claude_code" class="wide">Claude Code configuration folder (holds the sign-in)<input name="config_dir" value="{{ editing.config_dir }}" placeholder="~/.claude"></label>
+
+<fieldset class="wide"><legend>Reasoning effort levels the service accepts</legend>
+{% for level in efforts %}<label class="checkbox inline"><input type="checkbox" name="efforts" value="{{ level }}" {% if level in editing.efforts %}checked{% endif %}>{{ level }}</label>{% endfor %}
+<p class="hint">A higher requested level uses the closest lower one.</p></fieldset>
+<div class="wide" data-for="openai">
+<label class="checkbox"><input type="checkbox" name="send_temperature" {% if editing.send_temperature %}checked{% endif %}>Send a temperature (turn off for reasoning models that reject it)</label>
+<label class="checkbox"><input type="checkbox" name="strict_schema" {% if editing.strict_schema %}checked{% endif %}>Use strict JSON-schema mode (turn off if the service rejects the pipeline's schemas; answers are still validated)</label>
+</div>
+<label class="wide">Notes<input name="notes" value="{{ editing.notes }}"></label>
+</div>
+<div class="actions"><a class="button secondary" href="{{ url_for('provider_settings') }}">Cancel</a><button class="button" type="submit">Save</button></div>
+</form>
+</section>
+{% endif %}
+{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='providers.js') }}"></script>{% endblock %}

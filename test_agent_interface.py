@@ -44,7 +44,7 @@ class ProviderChoiceTests(TestCase):
     def test_index_offers_providers_and_agent_runs(self):
         page = self.client.get("/").get_data(as_text=True)
         self.assertIn('name="provider"', page)
-        self.assertIn("Anthropic API (Claude)", page)
+        self.assertIn("Claude (Anthropic API)", page)
         self.assertIn('name="effort"', page)
         self.assertIn("/agent-runs/new", page)
 
@@ -60,11 +60,11 @@ class ProviderChoiceTests(TestCase):
         manifest = read_json(manifest_path)
         saved = manifest["configuration"]
         self.assertEqual((saved["llm_provider"], saved["llm_model"], saved["reasoning_effort"]),
-                         ("anthropic", "claude-opus-5-5", "high"))
+                         ("claude", "claude-opus-5-5", "high"))
         llm = recorded_language_config(DEFAULT_CONFIG, manifest).llm
-        self.assertEqual((llm.provider, llm.model, llm.reasoning_effort), ("anthropic", "claude-opus-5-5", "high"))
+        self.assertEqual((llm.provider, llm.model, llm.reasoning_effort), ("claude", "claude-opus-5-5", "high"))
         run_page = self.client.get(f"/runs/{manifest['run_id']}").get_data(as_text=True)
-        self.assertIn("Anthropic API (Claude): claude-opus-5-5 (high effort)", run_page)
+        self.assertIn("Claude (Anthropic API): claude-opus-5-5 (high effort)", run_page)
 
     def test_unknown_choices_are_refused(self):
         for data in (dict(provider="gemini"), dict(effort="extreme")):

@@ -14,7 +14,8 @@ from typing import Any, Callable
 from flask import Flask, abort, jsonify, redirect, render_template, request, send_file, url_for
 from werkzeug.utils import secure_filename
 
-from .config import DEFAULT_CONFIG, EFFORT_LEVELS, PROVIDERS, PipelineConfig, llm_from_choices, setting_from_env
+from .config import (DEFAULT_CONFIG, default_provider as live_default, EFFORT_LEVELS, PROVIDERS, PipelineConfig, llm_from_choices, provider_status,
+                     resolve_provider)
 from .core import bounded_filename, display_path, read_json, resolve_path, run_lock, worker_alive, worker_marker
 from .errors import PipelineError
 from .human_review import apply_candidate_edits, approve_run, reject_run, request_correction
@@ -751,17 +752,36 @@ def create_app(
             abort(404)
         return send_file(path, as_attachment=True, download_name=artifact)
 
+    startup_default = live_default()
+    startup_model = PROVIDERS.get(config.llm.provider, {}).get("model")
+
     @app.context_processor
     def model_choices():
         """Provider, model and effort choices shared by every form that starts model work."""
         models = {key: info["model"] for key, info in PROVIDERS.items()}
-        models[config.llm.provider] = config.llm.model
-        return dict(llm_providers=PROVIDERS, default_provider=config.llm.provider, provider_models=models,
-                    effort_levels=EFFORT_LEVELS, default_effort=config.llm.reasoning_effort,
-                    provider_keys={key: bool(setting_from_env(info["api_key_env_var"])) for key, info in PROVIDERS.items()})
+        if config.llm.model != startup_model:  # a model set for this app instance, not the profile default
+            models[config.llm.provider] = config.llm.model
+        # The settings page can change the default provider while the interface runs.
+        preselected = live_default() if config.llm.provider == startup_default else config.llm.provider
+        suggestions = {key: list(dict.fromkeys([models[key], *info["models"]])) for key, info in PROVIDERS.items()}
+
+        def provider_label(name):
+            """Label of a provider recorded in a run (older runs use the aliases openai/anthropic)."""
+            try:
+                return PROVIDERS[resolve_provider(name)]["label"]
+            except ValueError:
+                return name or "Model"
+
+        return dict(llm_providers=PROVIDERS, default_provider=preselected, provider_models=models,
+                    provider_suggestions=suggestions, effort_levels=EFFORT_LEVELS,
+                    default_effort=config.llm.reasoning_effort, provider_label=provider_label,
+                    provider_states={key: provider_status(key) for key in PROVIDERS})
 
     from .agent_web import register_agent_runs
     from .localization_web import register_localization
+    from .settings_web import register_settings
+
+    register_settings(app)
 
     register_localization(app, config, lambda run_id: _run_dir(app, run_id))
     register_agent_runs(app, lambda run_id: _run_dir(app, run_id))

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import string
+from collections import Counter
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
@@ -103,7 +104,10 @@ Rules:
    height to the stated area (modelled, boundary_confidence at most medium, not independent validation). When the area
    covers several parts (main reach and a tributary), fit only the part holding most of it and say so in uncertainty.
    A fit up to 25% from the stated area is accepted with boundary_confidence low; keep the report area rather than
-   replacing it with an assumed height. Never widen limits just to match a reported area.
+   replacing it with an assumed height. Never widen limits just to match a reported area. If report_area_ha is set on
+   exactly one reach_corridor/valley_floor part and the report states no band height, code fits that part to the area
+   even without fit_report_area. Elevations (Seehöhe, m ü. A., "between 1,500 and 2,500 m" of altitude) go to
+   min_elev_m/max_elev_m: never read them as stations (hm), distances from the mouth or lengths.
 6. is_hypo 1 when it is uncertain which place or feature is meant (several candidates, local name not found, inferred
    identity). confidence high only for a feature the report names that matches exactly one candidate; medium when the
    location follows from stationing, named limits or a single match; low for a choice among several candidates,
@@ -156,7 +160,31 @@ include the main stream's fan reach (coverage); no part is more precise than the
 building for "in the area of X" or a total count placed on a village point (overprecision); no part maps an incident the
 report lists as another event or further report (attribution). deterministic_checks are problems computed by code: report each as an issue
 unless the part's reasoning already explains it.
+Issues are only problems a new placement can fix. A contradiction inside the report itself (a figure legend dated
+differently from the text, two different volumes or stations for the same thing) is a source_note, not an issue:
+give the segment, part_id, the two conflicting statements and how the placement handles it. Raise it as an issue only
+if the part does not say in its reasoning or uncertainty which statement it follows.
 """.strip()
+
+# Review findings about the report itself: recorded as notes, never sent back as placement corrections.
+SOURCE_NOTE_CODES = {"source_discrepancy", "source_inconsistency", "report_inconsistency", "report_discrepancy",
+                     "source_conflict", "date_discrepancy", "date_inconsistency"}
+
+
+def split_source_notes(review: dict) -> dict:
+    """Move issues coded as report inconsistencies to source_notes; status follows the remaining issues."""
+    notes = list(review.get("source_notes") or [])
+    issues = []
+    for issue in review.get("issues") or []:
+        if str(issue.get("code", "")).strip().lower().replace("-", "_").replace(" ", "_") in SOURCE_NOTE_CODES:
+            notes.append({"segment": issue.get("segment"), "part_id": issue.get("part_id", ""),
+                          "note": issue.get("message", "")})
+        else:
+            issues.append(issue)
+    status = review.get("status", "pass")
+    if not issues and status == "revision_required" and len(issues) < len(review.get("issues") or []):
+        status = "pass"  # every issue was a report inconsistency
+    return {**review, "status": status, "issues": issues, "source_notes": notes}
 
 VISION_PROMPT = """
 Attached images are the figures and photographs embedded in the report (maps, profiles, photos), in image_sources
@@ -205,6 +233,52 @@ def catchment_wide(seg: dict) -> bool:
 AREA_WORDING = re.compile(r"\bim Bereich\b|\bin der Umgebung\b|\bin the area of\b|\bnear\b|\bnella zona\b|\bnei pressi\b|"
                           r"\bdans le secteur\b|\bà proximité\b", re.I)
 TOTAL_WORDING = re.compile(r"\binsgesamt\b|\bin total\b|\bin summe\b|\bcomplessivamente\b|\bau total\b", re.I)
+# Wording that makes a number an elevation (German, English, Italian, French).
+ELEVATION_WORDING = re.compile(r"Seeh[öo]he|m\s*ü\.\s*(?:A|M|NN|d\.\s*M)\.?|Höhenlage|Höhenstufe|a\.\s*s\.\s*l\.|\basl\b|"
+                               r"above sea level|altitud|elevation|s\.\s*l\.\s*m|quota\b", re.I)
+
+
+def _hm(token) -> float | None:
+    """The station of an 'hm:<value>' point token, else None."""
+    if isinstance(token, str) and token.strip().startswith("hm:"):
+        try:
+            return float(token.strip()[3:].replace(",", "."))
+        except ValueError:
+            return None
+    return None
+
+
+def _quoted_elevations(text: str) -> set[float]:
+    """Numbers the text gives as elevations, e.g. 'zwischen 1.500 und 2.500 m Seehöhe' -> {1500, 2500}."""
+    values = set()
+    for match in ELEVATION_WORDING.finditer(text):
+        window = text[max(0, match.start() - 60):match.end() + 30]
+        for number in re.findall(r"\d{1,2}[.']\d{3}|\d{3,4}(?![\d.,']\d)", window):
+            value = float(re.sub(r"[.']", "", number))
+            if 200 <= value <= 4900:
+                values.add(value)
+    return values
+
+
+def elevation_misreads(part: dict) -> list[str]:
+    """Stations or distances in a placement part that equal an elevation its quotes give (an altitude band read as
+    distances from the mouth). A number the quotes also give as a station is not flagged."""
+    text = " ".join(q.get("text", "") for q in part.get("quotes", []))
+    elevations = _quoted_elevations(text)
+    if not elevations:
+        return []
+    out = []
+    for key, value in (part.get("args") or {}).items():
+        hm = _hm(value)
+        metres = hm * 100 if hm is not None else value if key in ("length_m", "max_dist_m", "radius_m") else None
+        if not isinstance(metres, (int, float)) or isinstance(metres, bool):
+            continue
+        if any(abs(metres - e) <= 0.01 * e for e in elevations):
+            if hm is not None and re.search(rf"\bhm\s*{hm:g}\b", text):
+                continue
+            out.append(f"args.{key}={value} ({metres:g} m) equals an elevation in the quotes; elevations go to "
+                       "min_elev_m/max_elev_m, never to stations, distances or lengths")
+    return out
 
 POINT_TOKEN_HELP = ("mouth | source (of the stream the reach runs along; main stream by default) | hm:<value> (main stream only) | "
                     "confluence:S# | <candidate id> | building:<fid> | xy:<x>,<y>")
@@ -326,11 +400,14 @@ def review_schema(seg_ids: list) -> dict:
              "properties": {"segment": {"enum": seg_ids}, "part_id": {"type": "string"}, "code": {"type": "string"},
                             "message": {"type": "string"}, "suggested_action": {"type": "string"}},
              "required": ["segment", "part_id", "code", "message", "suggested_action"]}
+    note = {"type": "object", "additionalProperties": False,
+            "properties": {"segment": {"enum": seg_ids}, "part_id": {"type": "string"}, "note": {"type": "string"}},
+            "required": ["segment", "part_id", "note"]}
     return {"name": "localization_review", "strict": True, "schema": {
         "type": "object", "additionalProperties": False,
         "properties": {"status": {"type": "string", "enum": ["pass", "revision_required"]}, "summary": {"type": "string"},
-                       "issues": {"type": "array", "items": issue}},
-        "required": ["status", "summary", "issues"]}}
+                       "issues": {"type": "array", "items": issue}, "source_notes": {"type": "array", "items": note}},
+        "required": ["status", "summary", "issues", "source_notes"]}}
 
 
 class Localizer:
@@ -861,16 +938,33 @@ class Localizer:
             if ans["location_confidence"] == "unknown":
                 raise ValueError("located requires a supported location; otherwise return unresolved")
             letters = iter(string.ascii_lowercase)
+            # A report area is fitted automatically only when exactly one band part carries it (an area shared by
+            # several parts would otherwise be mapped once per part).
+            band_areas = Counter((p.get("parameter") or {}).get("report_area_ha") for p in ans["parts"]
+                                 if p.get("method") in ("reach_corridor", "valley_floor"))
             for k, part in enumerate(ans["parts"]):
                 pid = f"{sid}{next(letters)}"
                 if any(str(value).strip().startswith("xy:") for value in part.get("args", {}).values()):
                     errs.append(f"part {k + 1}: model-supplied coordinates are not verified inputs; select a candidate or request data")
                     continue
+                misreads = elevation_misreads(part)
+                if misreads:
+                    errs.append(f"part {k + 1}: " + "; ".join(misreads))
+                    continue
+                auto_fit = band_areas[(part.get("parameter") or {}).get("report_area_ha")] == 1
                 try:
-                    cp = self.compiler.compile_part(sid, pid, part, adjust=True)
+                    cp = self.compiler.compile_part(sid, pid, part, adjust=True, auto_fit=auto_fit)
                 except TemplateError as exc:
                     errs.append(f"part {k + 1} ({part.get('method')}): {exc}")
                     continue
+                fitted_by_code = auto_fit and "fit_area_ha" in (cp["parameter"] or {}) and not (part.get("parameter") or {}).get("fit_report_area")
+                if fitted_by_code:
+                    try:
+                        evaluate_parameter(self.evaluator, cp["geometry"], cp["parameter"], label=pid)
+                    except Exception:
+                        # The reported area is out of reach for these limits: keep the model's own height instead.
+                        self.compiler.near_checks = []
+                        cp = self.compiler.compile_part(sid, pid, part, adjust=True)
                 checks, self.compiler.near_checks = list(self.compiler.near_checks), []
                 far = []
                 for stream, tok in checks:
@@ -1101,11 +1195,51 @@ class Localizer:
         if unmapped:
             out.append(f"segment {sid}: streams named in its quotes but not used by any part: {', '.join(unmapped)}; "
                        "map the reach if the process happened there")
+        unused = self._unused_named_features(sid)
+        if unused:
+            out.append(f"segment {sid}: places, roads or bridges named in its quotes but not used by any part: "
+                       f"{', '.join(unused)}; map them if this process reached them, or say in reasoning why not")
+        out.extend(self._uncovered_stations(sid))
         seg = next((s for s in self.run.segments if s["seg_id"] == sid), {})
         if (len(self.parts.get(sid, [])) == 1 and not catchment_wide(seg)
                 and len({q["page"] for q in self._segment_evidence(sid)}) >= 3):
             out.append(f"segment {sid}: one part although its evidence spans several pages; check for missing places")
         return out
+
+    def _unused_named_features(self, sid: str) -> list[str]:
+        """Named places, roads and bridges in the segment's part quotes that no part uses."""
+        parts = self.parts.get(sid, [])
+        text = " ".join(q.get("text", "") for p in parts for q in p.get("quotes", [])).casefold()
+        args = " ".join(str(v) for p in parts for v in (p.get("method_args") or {}).values())
+        used = set(re.findall(r"\b[A-Z]+\d+\b", args))
+        out = []
+        for c in self.facts["candidates"]:
+            if c["kind"] in ("streams", "catchment", "road_km") or c["id"] in used:
+                continue
+            names = [n for n in [c.get("name"), *c.get("aliases", [])] if n and len(n) >= 4]
+            if any(re.search(r"\b" + re.escape(n.casefold()) + r"\b", text) for n in names):
+                out.append(f"{c['id']} {c['name']}")
+        return list(dict.fromkeys(out))
+
+    def _uncovered_stations(self, sid: str) -> list[str]:
+        """Stations (hm) the segment's quotes name that lie outside every main-stream reach it maps."""
+        reaches = []
+        for p in self.parts.get(sid, []):
+            a = p.get("method_args") or {}
+            if p.get("method") in ("reach_corridor", "channel_reach") and (a.get("stream") or "main") in ("main", self.frame.get("main_stream")):
+                ends = [_hm(a.get("from_point")), _hm(a.get("to_point"))]
+                if None not in ends:
+                    reaches.append((min(ends), max(ends)))
+        if not reaches:
+            return []
+        text = " ".join(q.get("text", "") for p in self.parts.get(sid, []) for q in p.get("quotes", []))
+        quoted = {float(n.replace(",", ".")) for n in re.findall(r"\bhm\s*(\d+(?:[.,]\d+)?)", text)}
+        outside = sorted(h for h in quoted if not any(lo - 0.5 <= h <= hi + 0.5 for lo, hi in reaches))
+        if not outside:
+            return []
+        spans = ", ".join(f"hm {lo:g}–{hi:g}" for lo, hi in reaches)
+        return [f"segment {sid}: its quotes name {', '.join(f'hm {h:g}' for h in outside)}, outside the mapped main-stream "
+                f"reach ({spans}); extend the reach if the process extends there, or say in reasoning why not"]
 
     def _unmapped_streams(self, sid: str) -> list[str]:
         """Stream candidates named in the segment's part quotes that no part runs along or ends at."""
@@ -1126,6 +1260,18 @@ class Localizer:
             if c["kind"] == "streams" and c["id"] not in used and any(n.casefold() in text for n in names):
                 out.append(f"{c['id']} {c['name']}")
         return out
+
+    def _saved_review(self, sid: str, payload: dict) -> dict | None:
+        """The answer of the saved review of this segment when it reviewed exactly this payload, else None."""
+        import json
+
+        saved = read_json(self.loc / "llm" / f"review_{sid}.json") if (self.loc / "llm" / f"review_{sid}.json").exists() else None
+        if not isinstance(saved, dict) or not isinstance(saved.get("answer"), dict):
+            return None
+        # image_sources is added by _call from the images the placement cites, which the placement already fixes.
+        request = {k: v for k, v in (saved.get("request") or {}).items() if k != "image_sources"}
+        key = lambda value: json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)  # noqa: E731
+        return saved["answer"] if key(request) == key(json.loads(key(payload))) else None
 
     def review_call(self, only: list[str] | None = None) -> dict:
         """Review every segment, or with `only` just those segments, keeping the earlier reviews of the others."""
@@ -1148,17 +1294,25 @@ class Localizer:
                            "visuals": self.visuals.get(sid, []),
                            "evidence": self._segment_evidence(sid),
                            "evidence_pages": self._page_view(list(dict.fromkeys(q["page"] for q in self._segment_evidence(sid)))[:4], 5000)}
-                self.segment_reviews[sid] = self._call(f"review_{sid}", REVIEW_PROMPT, payload,
+                # Segments asked for again (after a correction) are always reviewed anew: a correction may return the
+                # same placement, and the saved review is then the one that asked for the correction.
+                saved = self._saved_review(sid, payload) if only is None or sid not in only else None
+                if saved is not None:
+                    # Same placement, checks and evidence as an earlier review (e.g. before an interruption): reuse it.
+                    self.segment_reviews[sid] = split_source_notes(saved)
+                    continue
+                self.segment_reviews[sid] = split_source_notes(self._call(f"review_{sid}", REVIEW_PROMPT, payload,
                     review_schema([sid]), lambda a: None,
-                    source_ids=self._cited_images(sid))
+                    source_ids=self._cited_images(sid)))
             reviews = [self.segment_reviews[s["seg_id"]] for s in self.run.segments if s["seg_id"] in self.segment_reviews]
             issues = [i for r in reviews for i in r["issues"]]
             result = {"status": "revision_required" if issues or any(r["status"] != "pass" for r in reviews) else "pass",
-                      "summary": "\n".join(r["summary"] for r in reviews), "issues": issues}
+                      "summary": "\n".join(r["summary"] for r in reviews), "issues": issues,
+                      "source_notes": [n for r in reviews for n in r.get("source_notes", [])]}
             write_json(self.loc / "llm" / "review.json", result)
             return result
-        return self._call("review", REVIEW_PROMPT, {"parts": table, "frame": self.frame,
-            "segment_results": self.assemble()["segment_results"]}, review_schema(seg_ids), lambda a: None)
+        return split_source_notes(self._call("review", REVIEW_PROMPT, {"parts": table, "frame": self.frame,
+            "segment_results": self.assemble()["segment_results"]}, review_schema(seg_ids), lambda a: None))
 
     # ================================================================== orchestration
     def _process_missing(self):
@@ -1324,10 +1478,12 @@ def localize_run(artifact_dir, package, *, client=None, config: PipelineConfig =
             llm = replace(llm, reasoning_effort=reasoning_effort)
         llm = replace(llm, max_output_tokens=max_output_tokens or llm.max_output_tokens,
                       max_request_chars=max(llm.max_request_chars, 12_000_000) if vision else llm.max_request_chars)
-        if llm.provider == "openai":
-            # The self-hosted vision service speaks the Responses API; Claude takes images in the Messages API.
-            llm = replace(llm, api_base_url=api_base_url or ("http://llm.igf.oeaw.ac.at/v1" if vision else llm.api_base_url),
-                          text_endpoint="/responses" if vision else llm.text_endpoint)
+        if vision:
+            # OpenAI-compatible providers take images in the Responses API (on the profile's vision service when it
+            # names one); Claude takes images in the Messages API.
+            llm = llm.for_images(api_base_url)
+        elif api_base_url and llm.api == "openai":
+            llm = replace(llm, api_base_url=api_base_url)
         config = replace(config, llm=llm)
         client = ChatClient.from_config(config.llm)
     return Localizer(artifact_dir, package, client, config, segments_table, log, vision=vision,

@@ -489,7 +489,7 @@ Each delete button stores its run-specific URL, title, folder, and collection si
 | Add a new web action or address | `web.py`, usually with matching HTML/JavaScript |
 | Change allowed upload/download formats | Constants and validation in `web.py`, plus the HTML file input if uploads change |
 | Change what live data is sent to the browser | `workspace.py` and the matching renderer in `status.js` |
-| Add a model provider or change its default model | `PROVIDERS` in `config.py`; the forms pick it up automatically |
+| Add a model provider or change its default model | `llm_providers.toml` (read by `load_providers()` in `config.py`); the forms and `--provider` pick it up automatically |
 | Change how agent runs start (flags, permissions) | `segment_mapping/agent_launch.py` |
 | Change pipeline processing itself | Pipeline/agent modules, not primarily the interface files |
 

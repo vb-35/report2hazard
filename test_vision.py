@@ -136,12 +136,15 @@ class VisionTests(TestCase):
 
     def test_cli_routes_to_working_endpoint_and_preserves_output(self):
         output = self.root / "analysis.json"
-        with patch.object(ChatClient, "from_config") as make_client, \
+        from multi_hazard_pipeline.config import PROVIDERS
+
+        with patch.dict(PROVIDERS["self_hosted"], vision_base_url="http://vision.invalid/v1"), \
+             patch.object(ChatClient, "from_config") as make_client, \
              patch("multi_hazard_pipeline.vision.analyze_image", return_value={"answer": "red"}) as analyze, \
              patch("sys.stdout", new_callable=StringIO):
             self.assertEqual(cli.main(["analyze-image", str(self.path), "--output", str(output)]), 0)
             config = make_client.call_args.args[0]
-            self.assertEqual(config.api_base_url, "http://llm.igf.oeaw.ac.at/v1")
+            self.assertEqual(config.api_base_url, "http://vision.invalid/v1")
             self.assertEqual(config.text_endpoint, "/responses")
             self.assertEqual(config.max_output_tokens, 4096)
             analyze.reset_mock()
