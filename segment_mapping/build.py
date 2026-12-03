@@ -72,11 +72,16 @@ def evaluate_parameter(ev: Evaluator, expr, parameter: dict | None, label: str =
         target = float(parameter["fit_area_ha"])
         lo, hi = [float(v) for v in parameter.get("bounds", [0, 100])]
         tol = float(parameter.get("tolerance_pct", 5))
+        fast_area = getattr(ev, "terrain_area_ha", None)
+        probe_lo = fast_area(expr, lo) if fast_area is not None else None
 
         def area(v):
+            if probe_lo is not None:
+                return fast_area(expr, v)
             return polygons_only(ev.geom(expr, v)).area / 1e4
 
-        a_lo, a_hi = area(lo), area(hi)
+        a_lo = probe_lo if probe_lo is not None else area(lo)
+        a_hi = area(hi)
         increasing = a_hi >= a_lo
         best, it = None, -1  # it + 1 = bisection steps
         if not (min(a_lo, a_hi) <= target <= max(a_lo, a_hi)):
@@ -96,7 +101,9 @@ def evaluate_parameter(ev: Evaluator, expr, parameter: dict | None, label: str =
                 lo = mid
             else:
                 hi = mid
-        value, fitted = best
+        value, _ = best
+        final_geom = ev.geom(expr, value)
+        fitted = polygons_only(final_geom).area / 1e4
         err = 100 * (fitted - target) / target
         fit = dict(target_ha=target, fitted_ha=round(fitted, 6), parameter_value=round(value, 6), error_pct=round(err, 3),
                    tolerance_pct=tol, within_tolerance=abs(err) <= tol, search_bounds=parameter.get("bounds", [0, 100]),
@@ -105,7 +112,7 @@ def evaluate_parameter(ev: Evaluator, expr, parameter: dict | None, label: str =
                    + (f" The closest fit differs {err:+.1f}% from the report area." if abs(err) > 5 else ""))
         if abs(err) > tol:
             raise SpecError(f"{label}: best fit {fitted:.4f} ha differs {err:.2f}% from target {target} ha (> {tol}%)")
-        return ev.geom(expr, value), fit
+        return final_geom, fit
     if "value" in parameter:
         return ev.geom(expr, parameter["value"]), None
     raise SpecError(f"{label}: parameter needs 'value' or 'fit_area_ha'")

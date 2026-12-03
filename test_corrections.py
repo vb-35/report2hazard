@@ -237,7 +237,121 @@ def check_chain_operations_and_fallback(source, translated, previous_answer, iss
     assert classified["rows"][2] == previous_answer["rows"][2]
 
 
+def test_initial_classification_cited_context_and_deduplicated_correction():
+    chunks = [
+        {"chunk_id": "doc-page-0001", "document_id": "doc", "filename": "report.pdf", "source_type": "pdf", "page": 1,
+         "text": "Starker Regen mobilisierte Geschiebe.", "translated_text": "Heavy rain mobilized sediment.",
+         "source_language": "German"},
+        {"chunk_id": "doc-page-0002", "document_id": "doc", "filename": "report.pdf", "source_type": "pdf", "page": 2,
+         "text": "Inhaltsverzeichnis und allgemeine Einleitung ohne Ereignisbezug.",
+         "translated_text": "Table of contents and general introduction unrelated to the event.",
+         "source_language": "German"},
+        {"chunk_id": "doc-page-0003", "document_id": "doc", "filename": "report.pdf", "source_type": "pdf", "page": 3,
+         "text": "Die Brücke wurde durch Geröll blockiert.", "translated_text": "The bridge was blocked by debris.",
+         "source_language": "German"},
+    ]
+    translated = {"doc_id": "doc", "chunks": chunks}
+    segments = {"doc_id": "doc", "segments": [
+        {"segment": 1, "causal_order": 1, "predecessor_segment_ids": [], "event": "Storm",
+         "process": "Bridge blocked by debris",
+         "evidence": [{"chunk_id": "doc-page-0003", "quote": "Die Brücke wurde durch Geröll blockiert."}]},
+        {"segment": 2, "causal_order": 2, "predecessor_segment_ids": [], "event": "Storm",
+         "process": "Heavy rain mobilized sediment",
+         "evidence": [{"chunk_id": "doc-page-0001", "quote": "Starker Regen mobilisierte Geschiebe."}]},
+    ]}
+    captured: list[dict] = []
+
+    class CaptureClient:
+        def complete_json(self, **kwargs):
+            data = kwargs["user_payload"]
+            captured.append(deepcopy(data))
+            result = {"rows": [labels(seg_id) for seg_id in data["requested_segment_ids"]]}
+            kwargs["validate"](result)
+            return result
+
+    # Initial classification receives ONLY the cited chunks, with matching request-local chunk IDs.
+    initial = classification_agent(CaptureClient(), segments, DEFAULT_CONFIG, source=translated)
+    init_payload = captured[-1]
+    assert "source" in init_payload
+    assert len(init_payload["source"]["chunks"]) == 2
+    assert [c["page"] for c in init_payload["source"]["chunks"]] == [1, 3]
+    assert [c["chunk_id"] for c in init_payload["source"]["chunks"]] == ["c1", "c2"]
+    assert init_payload["source"]["chunks"][0]["translated_text"] == "Heavy rain mobilized sediment."
+    assert init_payload["source"]["chunks"][1]["translated_text"] == "The bridge was blocked by debris."
+    # Segment 1 cited page 3 -> c2; segment 2 cited page 1 -> c1.
+    assert init_payload["segments"][0]["evidence"][0]["chunk_id"] == "c2"
+    assert init_payload["segments"][1]["evidence"][0]["chunk_id"] == "c1"
+
+    # Categorization correction with unchanged source omits duplicate previous_answer.translations.
+    classification_agent(
+        CaptureClient(), segments, DEFAULT_CONFIG, segment_ids=[1], existing=initial,
+        review_issues=[issue("categorization", [1])], source=translated, previous_source=translated,
+    )
+    corr_payload = captured[-1]
+    assert len(corr_payload["source"]["chunks"]) == 3
+    assert "translations" not in corr_payload["previous_answer"]
+
+    # When translation actually changed (previous_source != source), previous_answer.translations is retained.
+    changed_translated = deepcopy(translated)
+    changed_translated["chunks"][0]["translated_text"] = "Intense rain mobilized coarse sediment."
+    classification_agent(
+        CaptureClient(), segments, DEFAULT_CONFIG, segment_ids=[1], existing=initial,
+        review_issues=[issue("translation", [1])], source=changed_translated, previous_source=translated,
+    )
+    tr_corr_payload = captured[-1]
+    assert "translations" in tr_corr_payload["previous_answer"]
+    assert tr_corr_payload["previous_answer"]["translations"][0]["translated_text"] == "Heavy rain mobilized sediment."
+
+
+def test_classification_correction_ids_causal_graph_scope():
+    source = {"chunks": [
+        {"chunk_id": f"c{i}", "text": f"Sentence {i}.", "translated_text": f"Sentence {i}."}
+        for i in range(1, 5)
+    ]}
+    # Single-event report with two causally independent branches: (1 -> 2) and (3 -> 4).
+    previous_rows = [
+        {"segment": 1, "causal_order": 1, "predecessor_segment_ids": [], "event": "Schnannerbach",
+         "process": "Branch A root", "evidence": [{"chunk_id": "c1", "quote": "Sentence 1."}]},
+        {"segment": 2, "causal_order": 2, "predecessor_segment_ids": [1], "event": "Schnannerbach",
+         "process": "Branch A effect", "evidence": [{"chunk_id": "c2", "quote": "Sentence 2."}]},
+        {"segment": 3, "causal_order": 3, "predecessor_segment_ids": [], "event": "Schnannerbach",
+         "process": "Branch B root", "evidence": [{"chunk_id": "c3", "quote": "Sentence 3."}]},
+        {"segment": 4, "causal_order": 4, "predecessor_segment_ids": [3], "event": "Schnannerbach",
+         "process": "Branch B effect", "evidence": [{"chunk_id": "c4", "quote": "Sentence 4."}]},
+    ]
+    previous = {"rows": previous_rows}
+
+    # Modifying branch A (1 -> 5, updating 2's predecessor) retains causally unrelated branch B (3, 4) in the same event.
+    revised_a = {"segments": [
+        previous_rows[0] | {"segment": 5, "process": "Revised branch A root"},
+        previous_rows[1] | {"predecessor_segment_ids": [5]},
+        deepcopy(previous_rows[2]),
+        deepcopy(previous_rows[3]),
+    ]}
+    assert pipeline.classification_correction_ids(
+        previous, revised_a, [issue("segmentation", [1])], source, source,
+    ) == [2, 5]
+
+    # Modifying branch A downstream node (segment 2) includes its predecessor (1) while retaining branch B (3, 4).
+    revised_a2 = {"segments": [
+        deepcopy(previous_rows[0]),
+        previous_rows[1] | {"process": "Revised branch A effect"},
+        deepcopy(previous_rows[2]),
+        deepcopy(previous_rows[3]),
+    ]}
+    assert pipeline.classification_correction_ids(
+        previous, revised_a2, [issue("segmentation", [2])], source, source,
+    ) == [1, 2]
+
+    # Categorization-only issue affects only the flagged segment.
+    assert pipeline.classification_correction_ids(
+        previous, {"segments": deepcopy(previous_rows)}, [issue("categorization", [3])], source, source,
+    ) == [3]
+
+
 def main():
+    test_initial_classification_cited_context_and_deduplicated_correction()
+    test_classification_correction_ids_causal_graph_scope()
     with (TemporaryDirectory(prefix="hazard-corrections-") as directory,
           patch.object(urllib.request.OpenerDirector, "open", blocked_network),
           patch.object(socket.socket, "connect", blocked_network),

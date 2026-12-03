@@ -106,7 +106,7 @@ class FakeModel:
             args = {k: None for k in arg_keys}
             base = dict(label=f"part {seg}", parameter={"value": None, "basis": "none", "justification": "", "report_area_ha": None},
                         is_hypo=0, confidence="medium", evidence_type="text", quotes=[{"page": ev["page"], "text": ev["quote"]}],
-                        rep_value="", reasoning="r", uncertainty="u", alternatives="", reason_is_hypo="h", reason_confidence="c")
+                        rep_value="", reasoning="r", uncertainty="u", alternatives="none identified", reason_is_hypo="h", reason_confidence="c")
             if seg == 1:
                 part = dict(base, method="catchment", confidence="high", args=dict(args, candidate="catch"))
             elif seg == 2:
@@ -490,6 +490,305 @@ class LocalizationStageTests(TestCase):
         self.assertEqual(res["status"], "delivered", res.get("build"))
         self.assertEqual(res["review"]["status"], "pass")
 
+    def test_compact_preflight_and_shared_payload_key_order(self):
+        from multi_hazard_pipeline.agents.localization_agent import Localizer, _compact_preflight
+
+        sample = {
+            "ok": True,
+            "errors": [],
+            "warnings": ["dem: minor nodata gap"],
+            "primary_dem": "dem",
+            "layers": [{"name": "streams", "role": "streams", "count": 2}],
+            "rasters": [{
+                "name": "dem", "role": "dem", "actual_crs": CRS, "width": 200, "height": 200,
+                "resolution": [10.0, 10.0], "coverage_fraction": 0.995, "gap_count": 50, "is_primary": True,
+                "gaps": [{"kind": "nodata", "area_m2": 100.0, "bounds": [0, 0, 10, 10]} for _ in range(50)],
+                "gaps_truncated": False, "method": "pixel footprint",
+            }],
+        }
+        compact = _compact_preflight(sample)
+        self.assertEqual(compact["warnings"], ["dem: minor nodata gap"])
+        self.assertEqual(compact["primary_dem"], "dem")
+        self.assertEqual(compact["layers"], sample["layers"])
+        self.assertEqual(compact["rasters"], [{
+            "name": "dem", "role": "dem", "actual_crs": CRS,
+            "resolution": [10.0, 10.0], "coverage_fraction": 0.995, "gap_count": 50, "is_primary": True,
+        }])
+        self.assertNotIn("gaps", compact["rasters"][0])
+        self.assertIn("gaps", sample["rasters"][0])  # original preflight untouched
+
+        model = FakeModel()
+        localizer = Localizer(self.pipe, self.pkg, model, vision=False, log=lambda m: None)
+        localizer.prepare()
+        localizer.build_facts()
+        localizer.frame_call()
+        localizer.segment_call(localizer.run.segments[0])
+        seg_req = next(r for r in model.requests if r["name"] == "segment_placement")
+        keys = list(seg_req["payload"].keys())
+        self.assertEqual(keys[:6], ["frame", "candidates", "methods", "point_tokens", "spatial_preflight", "acquisition_providers"])
+        self.assertNotIn("gaps", seg_req["payload"]["spatial_preflight"]["rasters"][0])
+
+    def test_static_schemas_property_order_and_alternatives_constraint(self):
+        from jsonschema import Draft202012Validator, ValidationError
+        from multi_hazard_pipeline.agents.localization_agent import review_schema, segment_schema
+
+        s1 = segment_schema("1", ["S1", "C1"], ["catchment", "reach_corridor"], visual=False, allow_data_requests=True)
+        s2 = segment_schema("2", ["S1", "C1"], ["catchment", "reach_corridor"], visual=False, allow_data_requests=True)
+        self.assertEqual(s1, s2)
+        props = list(s1["schema"]["properties"].keys())
+        self.assertEqual(
+            props,
+            ["segment", "localization_status", "reason", "event_confidence", "location_confidence",
+             "boundary_confidence", "parts", "data_requests"],
+        )
+        self.assertEqual(s1["schema"]["required"], props)
+        self.assertEqual(s1["schema"]["properties"]["segment"], {"type": "string"})
+        self.assertEqual(s1["schema"]["properties"]["parts"]["items"]["properties"]["alternatives"]["minLength"], 1)
+        self.assertEqual(s1["schema"]["properties"]["data_requests"]["maxItems"], 2)
+
+        no_req = segment_schema("1", ["S1", "C1"], ["catchment"], visual=False, allow_data_requests=False)
+        self.assertEqual(no_req["schema"]["properties"]["data_requests"]["maxItems"], 0)
+        validator = Draft202012Validator(no_req["schema"])
+        with self.assertRaises(ValidationError):
+            validator.validate({
+                "segment": "1", "localization_status": "unresolved", "reason": "none",
+                "event_confidence": "unknown", "location_confidence": "unknown", "boundary_confidence": "unknown",
+                "parts": [], "data_requests": [{"provider": "p", "role": "roads", "query": "x", "reason": "y"}],
+            })
+
+        r1 = review_schema(["1"])
+        r2 = review_schema(["2"])
+        r_all = review_schema(["1", "2", "3"])
+        self.assertEqual(r1, r2)
+        self.assertEqual(r1, r_all)
+        self.assertEqual(r1["schema"]["properties"]["issues"]["items"]["properties"]["segment"], {"type": "string"})
+
+    def test_frame_auto_sorts_unsorted_chainage_anchors(self):
+        from multi_hazard_pipeline.agents.localization_agent import Localizer
+
+        class UnsortedAnchors(FakeModel):
+            def complete_json(self, **kwargs):
+                validate = kwargs.pop("validate")
+                answer = super().complete_json(validate=lambda a: None, **kwargs)
+                if kwargs["response_schema"]["name"] == "localization_frame":
+                    answer["chainage_anchors"] = [
+                        {"value": 4, "point": self.bridge, "page": 2, "quote": "Der Murgang erreichte die Testbrücke bei hm 4"},
+                        {"value": 0, "point": "mouth", "page": None, "quote": ""},
+                    ]
+                validate(answer)
+                return answer
+
+        localizer = Localizer(self.pipe, self.pkg, UnsortedAnchors(), vision=False, log=lambda m: None)
+        localizer.prepare()
+        localizer.build_facts()
+        localizer.frame_call()
+        self.assertEqual([a["value"] for a in localizer.frame["chainage_anchors"]], [0, 4])
+
+    def test_segment_call_auto_corrects_unambiguous_quote_page_mismatch(self):
+        from multi_hazard_pipeline.agents.localization_agent import Localizer
+
+        class WrongQuotePage(FakeModel):
+            def complete_json(self, **kwargs):
+                validate = kwargs.pop("validate")
+                answer = super().complete_json(validate=lambda a: None, **kwargs)
+                if kwargs["response_schema"]["name"] == "segment_placement":
+                    # Segment 3's quote is actually on page 2; give wrong page 3.
+                    answer["parts"][0]["quotes"][0]["page"] = 3
+                validate(answer)
+                return answer
+
+        localizer = Localizer(self.pipe, self.pkg, WrongQuotePage(), vision=False, log=lambda m: None)
+        localizer.prepare()
+        localizer.build_facts()
+        localizer.frame_call()
+        # Without fix_quote (e.g. batch-scoped link_evidence), page mismatch is still rejected.
+        self.assertIn("belongs to text page 2", localizer._verify_quote(3, "Der Murgang erreichte die Testbrücke bei hm 4"))
+        # In segment_call, the mismatch is auto-corrected in place on both stored answer and compiled part.
+        localizer.segment_call(localizer.run.segments[2])
+        self.assertEqual(localizer.answers["3"]["parts"][0]["quotes"][0]["page"], 2)
+        self.assertEqual(localizer.parts["3"][0]["quotes"][0]["pdf_page"], 2)
+        self.assertEqual(localizer.parts["3"][0]["rep_page"], str(localizer.run.printed(2)))
+
+    def test_evidence_bundle_reserves_linked_pages_and_uses_six_pages(self):
+        from multi_hazard_pipeline.agents.localization_agent import Localizer
+
+        localizer = Localizer(self.pipe, self.pkg, FakeModel(), vision=False, log=lambda m: None)
+        localizer.prepare()
+        localizer.seg_quotes["1"] = [{"pdf_page": p, "quote": f"approved p{p}"} for p in (1, 2, 3, 4, 5, 6)]
+        localizer.links["1"] = [
+            {"page": 12, "quote": "station hm 4", "kind": "station", "note": "station"},
+            {"page": 15, "quote": "fan extent", "kind": "extent", "note": "extent"},
+            {"page": 18, "quote": "timing", "kind": "timing", "note": "timing"},
+        ]
+        ev = localizer._segment_evidence("1")
+        selected = [q["pdf_page"] for q in localizer._evidence_bundle_quotes("1", ev, max_pages=6)]
+        self.assertEqual(len(selected), 6)
+        self.assertIn(12, selected)
+        self.assertIn(15, selected)
+        self.assertEqual(selected[:4], [1, 2, 3, 4])
+
+    def test_correction_prompt_instruction_appended_on_correction_calls(self):
+        from multi_hazard_pipeline.agents.localization_agent import Localizer, SEGMENT_CORRECTION_INSTRUCTION
+
+        model = FakeModel()
+        localizer = Localizer(self.pipe, self.pkg, model, vision=False, log=lambda m: None)
+        localizer.prepare()
+        localizer.build_facts()
+        localizer.frame_call()
+        localizer.segment_call(localizer.run.segments[0])
+        localizer.segment_call(localizer.run.segments[0], correction={
+            "previous_answer": localizer.answers["1"],
+            "review_issues": [{"segment": "1", "part_id": "1a", "code": "missing_place", "message": "m", "suggested_action": "a"}],
+        })
+        seg_calls = [r for r in model.requests if r["name"] == "segment_placement"]
+        self.assertNotIn(SEGMENT_CORRECTION_INSTRUCTION, seg_calls[0]["prompt"])
+        self.assertIn(SEGMENT_CORRECTION_INSTRUCTION, seg_calls[1]["prompt"])
+
+    def test_localize_run_configures_repair_and_task_reasoning_efforts_and_fingerprint(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        from multi_hazard_pipeline.agents.localization_agent import Localizer, localize_run
+        from multi_hazard_pipeline.agents.localization_state import input_fingerprint
+        from multi_hazard_pipeline.config import DEFAULT_CONFIG
+
+        base_settings = {"model": "m", "vision": False, "network": False, "reasoning": "medium"}
+        fp_plain = input_fingerprint(self.pipe, self.pkg, settings=base_settings)
+        fp_empty_opt = input_fingerprint(self.pipe, self.pkg, settings={**base_settings, "task_efforts": {}, "repair_effort": None})
+        fp_with_efforts = input_fingerprint(self.pipe, self.pkg, settings={**base_settings, "task_efforts": {"localization_evidence": "low"}})
+        self.assertEqual(fp_plain, fp_empty_opt)
+        self.assertNotEqual(fp_plain, fp_with_efforts)
+
+        with patch("multi_hazard_pipeline.llm.ChatClient.from_config") as mock_client, \
+             patch.object(Localizer, "run_all", return_value={}):
+            localize_run(
+                self.pipe, self.pkg, config=DEFAULT_CONFIG, vision=False,
+                task_reasoning_efforts={"localization_evidence": "low", "localization_review": "low"},
+            )
+            llm = mock_client.call_args.args[0]
+            self.assertEqual(llm.repair_reasoning_effort, "low")
+            self.assertEqual(dict(llm.task_reasoning_efforts), {"localization_evidence": "low", "localization_review": "low"})
+
+            low_cfg = replace(DEFAULT_CONFIG, llm=replace(DEFAULT_CONFIG.llm, reasoning_effort="low"))
+            localize_run(self.pipe, self.pkg, config=low_cfg, vision=False)
+            self.assertIsNone(mock_client.call_args.args[0].repair_reasoning_effort)
+
+    def test_concurrent_localizer_execution_is_deterministic_and_checkpoints_intact(self):
+        import threading
+        import time
+        from dataclasses import replace
+        from unittest.mock import patch
+        from PIL import Image
+        import geopandas as gpd
+        from multi_hazard_pipeline.agents.localization_agent import localize_run
+        from multi_hazard_pipeline.config import DEFAULT_CONFIG, effective_concurrency
+        from multi_hazard_pipeline.llm import ChatClient
+
+        figures = [Image.new("RGB", (320, 240), colour) for colour in ("red", "green", "blue", "yellow")]
+        figures[0].save(self.tmp / "report.pdf", save_all=True, append_images=figures[1:])
+        for figure in figures:
+            figure.close()
+
+        # Run a baseline sequential pass first to compare exact outputs against concurrent execution.
+        seq_res = localize_run(self.pipe, self.pkg, client=FakeModel(), browser_check=False, log=lambda m: None)
+        self.assertEqual(seq_res["status"], "delivered")
+        seq_parts = list(gpd.read_file(self.pipe / "localization/outputs/segments.shp")["part_id"])
+        seq_results = json.loads((self.pipe / "localization/outputs/segment_results.json").read_text(encoding="utf-8"))
+
+        # Fresh pipeline run for concurrent execution using a real ChatClient (effective_concurrency == 3).
+        conc_root = self.tmp / "conc"
+        conc_pipe = make_pipeline_run(conc_root)
+        shutil.copy2(self.tmp / "report.pdf", conc_root / "report.pdf")
+
+        llm_cfg = replace(
+            DEFAULT_CONFIG.llm,
+            api_base_url="https://example.invalid/v1",
+            text_endpoint="/responses",
+            retries=1,
+            stream=False,
+            max_request_chars=12_000_000,
+        )
+        config = replace(DEFAULT_CONFIG, llm=llm_cfg, max_concurrency=3)
+        client = ChatClient(api_key="test-key", config=llm_cfg)
+        self.assertEqual(effective_concurrency(config, client), 3)
+
+        state_lock = threading.Lock()
+        helper = FakeModel()
+        in_flight = 0
+        max_in_flight = 0
+
+        class _FakeHTTPResponse:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def read(self):
+                return self._payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            nonlocal in_flight, max_in_flight
+            body = json.loads(req.data.decode("utf-8"))
+            fmt = body["text"]["format"]
+            schema = {"name": fmt["name"], "schema": fmt["schema"]}
+            user_content = body["input"][1]["content"]
+            images = []
+            if isinstance(user_content, list):
+                merged = {}
+                for block in user_content:
+                    if block["type"] == "input_text":
+                        text = block["text"]
+                        if text.startswith("Shared context"):
+                            merged.update(json.loads(text.split(": ", 1)[1]))
+                        elif text.startswith("This call: "):
+                            merged.update(json.loads(text.split(": ", 1)[1]))
+                        else:
+                            merged.update(json.loads(text))
+                    elif block["type"] == "input_image":
+                        images.append(block["image_url"])
+                user_payload = merged
+            else:
+                user_payload = json.loads(user_content)
+
+            if schema["name"] in ("segment_placement", "localization_review"):
+                with state_lock:
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                try:
+                    time.sleep(0.05)
+                finally:
+                    with state_lock:
+                        in_flight -= 1
+
+            with state_lock:
+                ans = helper.complete_json(
+                    system_prompt="", user_payload=user_payload, validate=lambda a: None,
+                    response_schema=schema, images=images,
+                )
+            resp = {
+                "status": "completed",
+                "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": json.dumps(ans)}]}],
+            }
+            return _FakeHTTPResponse(json.dumps(resp).encode("utf-8"))
+
+        with patch("multi_hazard_pipeline.llm.request.urlopen", side_effect=fake_urlopen):
+            conc_res = localize_run(conc_pipe, self.pkg, client=client, config=config, browser_check=False, log=lambda m: None)
+
+        self.assertEqual(conc_res["status"], "delivered", conc_res.get("build"))
+        self.assertGreaterEqual(max_in_flight, 2)
+        conc_parts = list(gpd.read_file(conc_pipe / "localization/outputs/segments.shp")["part_id"])
+        conc_results = json.loads((conc_pipe / "localization/outputs/segment_results.json").read_text(encoding="utf-8"))
+        self.assertEqual(conc_parts, seq_parts)
+        self.assertEqual(conc_results, seq_results)
+        checkpoint = json.loads((conc_pipe / "localization/llm/checkpoint.json").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(checkpoint["answers"].keys()), ["1", "2", "3"])
+        self.assertEqual(sorted(checkpoint["parts"].keys()), ["1", "2", "3"])
+        inventory = json.loads((conc_pipe / "localization/llm/image_inventory.json").read_text(encoding="utf-8"))
+        self.assertEqual(inventory["uninspected"], [])
+
 
 class RunPageTests(TestCase):
     def test_constant_offset_is_backward_compatible(self):
@@ -553,6 +852,101 @@ class VisionSourceTests(TestCase):
             # Page 2 has a figure caption but only the logo: a vector figure, listed, never rendered. Tables are text.
             self.assertEqual([f["caption"] for f in summary["vector_figures_not_attached"]], ["Abbildung 65: Längsprofil"])
             self.assertEqual(reports.select([99]), [])  # no figure on the evidence pages: the call is text-only
+
+    def test_text_only_evidence_page_selects_neighbouring_figure(self):
+        from PIL import Image
+        from multi_hazard_pipeline.agents.localization_vision import ReportImages
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            # Pages 1-3: repeated logo (dropped), page 4: small icon (dropped -> text-only), page 5: distinct figure.
+            pictures = [Image.new("RGB", (320, 240), "grey") for _ in range(3)]
+            pictures += [Image.new("RGB", (80, 100), "black"), Image.new("RGB", (320, 240), "green")]
+            pictures[0].save(root / "report.pdf", save_all=True, append_images=pictures[1:])
+            pages = [{"pdf_page": 4, "file": "report.pdf", "file_page": 4, "printed_page": 130}]
+            reports = ReportImages({"inputs": [{"path": str(root / "report.pdf")}]}, pages, root / "llm/images", lambda m: None)
+            selected = reports.select([4])
+            self.assertEqual(len(selected), 1)
+            self.assertEqual(reports.sources[selected[0]]["file_page"], 5)
+            self.assertEqual(reports.select([99]), [])
+
+    def test_adaptive_resolution_for_photos_vs_maps_and_uncaptioned(self):
+        from PIL import Image
+        from multi_hazard_pipeline.agents.localization_vision import MAX_EDGE_PX, PHOTO_MAX_EDGE_PX, ReportImages
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pictures = [
+                Image.new("RGB", (2400, 1200), "red"),     # p1: damage photo -> PHOTO_MAX_EDGE_PX
+                Image.new("RGB", (2400, 1200), "green"),   # p2: overview map -> MAX_EDGE_PX
+                Image.new("RGB", (2400, 1200), "blue"),    # p3: orthophoto (contains "foto" & "Orthofoto") -> MAX_EDGE_PX
+                Image.new("RGB", (2400, 1200), "yellow"),  # p4: uncaptioned -> MAX_EDGE_PX
+            ]
+            pictures[0].save(root / "report.pdf", save_all=True, append_images=pictures[1:])
+            pages = [{"pdf_page": i, "file": "report.pdf", "file_page": i, "printed_page": i} for i in range(1, 5)]
+            captions = [
+                {"kind": "Abbildung", "pdf_page": 1, "caption": "Abbildung 1: Foto der beschädigten Brücke"},
+                {"kind": "Abbildung", "pdf_page": 2, "caption": "Abbildung 2: Übersichtskarte mit Foto-Standorten"},
+                {"kind": "Abbildung", "pdf_page": 3, "caption": "Abbildung 3: Orthofoto des Schwemmkegels"},
+            ]
+            reports = ReportImages(
+                {"inputs": [{"path": str(root / "report.pdf")}]}, pages, root / "llm/images", lambda m: None, captions=captions
+            )
+            widths = {s["file_page"]: s["width"] for s in reports.sources.values()}
+            self.assertEqual(widths[1], PHOTO_MAX_EDGE_PX)
+            self.assertEqual(widths[2], MAX_EDGE_PX)
+            self.assertEqual(widths[3], MAX_EDGE_PX)
+            self.assertEqual(widths[4], MAX_EDGE_PX)
+
+    def test_opt_in_vector_figure_rendering_and_fallback(self):
+        from unittest.mock import patch
+        from PIL import Image
+        from multi_hazard_pipeline.agents.localization_vision import ReportImages
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            # Only small icon on page 1 -> no embedded figure; figure caption makes it a vector figure.
+            Image.new("RGB", (80, 80), "white").save(root / "report.pdf")
+            pages = [{"pdf_page": 1, "file": "report.pdf", "file_page": 1, "printed_page": 10}]
+            captions = [{"kind": "Abbildung", "pdf_page": 1, "caption": "Abbildung 1: Längsprofil"}]
+
+            rendered = ReportImages(
+                {"inputs": [{"path": str(root / "report.pdf")}]}, pages, root / "llm_render/images",
+                lambda m: None, captions=captions, render_vector_figures=True,
+            )
+            self.assertEqual(len(rendered.sources), 1)
+            self.assertEqual(rendered.vector_figures, [])
+
+            with patch("pypdfium2.PdfDocument", side_effect=RuntimeError("render boom")):
+                fallback = ReportImages(
+                    {"inputs": [{"path": str(root / "report.pdf")}]}, pages, root / "llm_fallback/images",
+                    lambda m: None, captions=captions, render_vector_figures=True,
+                )
+            self.assertEqual(fallback.sources, {})
+            self.assertEqual([f["caption"] for f in fallback.vector_figures], ["Abbildung 1: Längsprofil"])
+            self.assertTrue(any("vector figure render failed" in e for e in fallback.errors))
+
+    def test_attach_is_thread_safe_under_concurrent_calls(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from PIL import Image
+        from multi_hazard_pipeline.agents.localization_vision import ReportImages
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            pictures = [Image.new("RGB", (320, 240), (30 * k, 40 * k, 100)) for k in range(1, 7)]
+            pictures[0].save(root / "report.pdf", save_all=True, append_images=pictures[1:])
+            pages = [{"pdf_page": i, "file": "report.pdf", "file_page": i, "printed_page": i} for i in range(1, 7)]
+            reports = ReportImages({"inputs": [{"path": str(root / "report.pdf")}]}, pages, root / "llm/images", lambda m: None)
+            all_ids = list(reports.sources.keys())
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futures = [pool.submit(reports.attach, [sid]) for sid in all_ids]
+                for f in futures:
+                    imgs, srcs = f.result()
+                    self.assertEqual(len(imgs), 1)
+                    self.assertEqual(len(srcs), 1)
+            inv = json.loads((root / "llm/image_inventory.json").read_text(encoding="utf-8"))
+            self.assertEqual(inv["inspected"], sorted(all_ids))
+            self.assertEqual(inv["uninspected"], [])
 
     def test_picture_inputs_and_unreadable_files(self):
         from PIL import Image

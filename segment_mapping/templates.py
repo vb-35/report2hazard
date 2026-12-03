@@ -6,6 +6,7 @@ the expression, decides the placement class from the method, and applies rule 5d
 from __future__ import annotations
 
 import json
+import math
 import re
 
 METHODS = {
@@ -185,19 +186,21 @@ class Compiler:
             raise TemplateError("report_outline must be a verified candidate explicitly linked to this segment")
         par = ans.get("parameter") or {}
         uses_param = m in PARAMS
-        g, layers = self._geometry(m, a), set()
+        report_area = par.get("report_area_ha")
+        fitting = bool(report_area and par.get("fit_report_area", False) and m in ("reach_corridor", "valley_floor"))
+        g, layers = self._geometry(m, a, fit_area_ha=float(report_area) if fitting else None), set()
         if m == "feature":
             kind = self.cands[self._cand(a["candidate"])].get("geom_type", "")
             uses_param = "Polygon" not in kind
-        report_area = par.get("report_area_ha")
         basis = par.get("basis") or "assumption"
         parameter, rule5d = None, False
         if uses_param:
             name, default, (lo, hi) = PARAMS[m]
-            if report_area and par.get("fit_report_area", False) and m in ("reach_corridor", "valley_floor"):
+            if fitting:
                 # Accept the closest fit up to 25% from the report area (boundary confidence then low, see FIT_EXACT_PCT)
                 # rather than pushing the model to drop the report value for an assumed height (rule 5d).
-                parameter = {"name": name, "unit": "m", "fit_area_ha": float(report_area), "bounds": [0, 60],
+                # Lower bound -2 m accommodates convex alluvial fans where fan lobes lie slightly below channel bed.
+                parameter = {"name": name, "unit": "m", "fit_area_ha": float(report_area), "bounds": [-2, 60],
                              "tolerance_pct": FIT_ACCEPT_PCT}
             else:
                 v = par.get("value")
@@ -319,7 +322,7 @@ class Compiler:
             names.append(self._layer("buildings"))
         return "; ".join(dict.fromkeys(names)) or "provided spatial package"
 
-    def _geometry(self, m, a):
+    def _geometry(self, m, a, *, fit_area_ha: float | None = None):
         P = "$param"
         if m == "report_outline":
             return self.figures[a["candidate"]]["geometry"]
@@ -351,7 +354,13 @@ class Compiler:
                 line = {"between": {"line": s, "from": self.point(f, line=s), "to": self.point(t, line=s)}}
                 if s != "main":
                     self.near_checks.extend((s, tok) for tok in (f, t) if str(tok).startswith("hm:"))
-            terr = {"channels": [line], "max_dist_m": float(a["max_dist_m"] or 50), "height_m": P}
+            if a["max_dist_m"]:
+                max_dist = float(a["max_dist_m"])
+            elif fit_area_ha and fit_area_ha > 0:
+                max_dist = max(50.0, min(500.0, float(round(math.sqrt(fit_area_ha * 10000) * 1.2))))
+            else:
+                max_dist = 50.0
+            terr = {"channels": [line], "max_dist_m": max_dist, "height_m": P}
             if a["within_catchment"]:
                 terr["within"] = "catch"
             return {"terrain": terr}

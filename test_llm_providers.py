@@ -484,3 +484,96 @@ def test_claude_code_transport_uses_the_sign_in_never_an_api_key(monkeypatch, tm
             client.complete_json(system_prompt="Task", user_payload={}, validate=lambda a: None, response_schema=SCHEMA)
     finally:
         reload_providers()
+
+
+def test_schema_key_caches_across_different_segment_and_page_enums(monkeypatch):
+    from multi_hazard_pipeline.agents.localization_agent import evidence_schema, segment_schema
+    from multi_hazard_pipeline.llm import _RequestError
+
+    monkeypatch.setattr(ap, "_PROMPT_ONLY_SCHEMAS", set())
+    seg1 = segment_schema(1, ["S1", "S2"], ["reach_corridor", "point_buffer"], visual=False)
+    seg2 = segment_schema(2, ["S1", "S3", "S4"], ["reach_corridor", "point_buffer"], visual=False)
+    seg_vis = segment_schema(2, ["S1", "S3", "S4"], ["reach_corridor", "point_buffer"], visual=True)
+    assert ap._schema_key(seg1) == ap._schema_key(seg2)
+    assert ap._schema_key(seg1) != ap._schema_key(seg_vis)
+
+    ev1 = evidence_schema([1, 2], [1, 2])
+    ev2 = evidence_schema([1, 2, 3], [3, 4, 5])
+    assert ap._schema_key(ev1) == ap._schema_key(ev2)
+
+    transport = ap.AnthropicTransport.__new__(ap.AnthropicTransport)
+    sent = []
+
+    def fake_send(params, *, timeout_seconds, request_error):
+        sent.append(params)
+        if "format" in (params.get("output_config") or {}):
+            raise request_error("Anthropic API HTTP 400 (invalid_request_error): Schema is too complex.")
+        return ap.as_chat_completion(_message('{"segment": 1}'))
+
+    transport._send = fake_send
+    base_params = {
+        "model": "m",
+        "system": [{"type": "text", "text": "Task"}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "This call: {}"}]}],
+        "max_tokens": 10,
+        "output_config": {"format": {"type": "json_schema", "schema": {}}, "effort": "medium"},
+    }
+    transport.send(base_params, timeout_seconds=5, request_error=_RequestError, schema=seg1)
+    assert len(sent) == 2 and "format" not in sent[1]["output_config"]
+    # Second segment has a different candidate list (["S1", "S3", "S4"]), yet reuses the cached fallback immediately.
+    transport.send(base_params, timeout_seconds=5, request_error=_RequestError, schema=seg2)
+    assert len(sent) == 3 and "format" not in sent[2]["output_config"]
+    assert '"S3"' in sent[2]["messages"][0]["content"][-1]["text"]
+    assert '"S4"' in sent[2]["messages"][0]["content"][-1]["text"]
+
+
+def test_shared_payload_keys_synced_between_providers():
+    from multi_hazard_pipeline import llm
+
+    assert ap.SHARED_PAYLOAD_KEYS == llm.SHARED_PAYLOAD_KEYS
+    assert {"terminology_mappings", "controlled_labels"} <= set(ap.SHARED_PAYLOAD_KEYS)
+    shared, rest = ap._split_payload(json.dumps({
+        "chunks": [{"id": "c1"}],
+        "controlled_labels": {"x": ["a"]},
+        "terminology_mappings": {"de": "en"},
+    }))
+    assert shared.startswith("Shared context")
+    assert list(json.loads(shared.split(": ", 1)[1]).keys()) == ["terminology_mappings", "controlled_labels"]
+    assert json.loads(rest.split(": ", 1)[1]) == {"chunks": [{"id": "c1"}]}
+
+
+def test_anthropic_respects_per_task_repair_and_override_efforts(monkeypatch, tmp_path):
+    sent = []
+
+    class FakeTransport:
+        def __init__(self, api_key):
+            self.api_key = api_key
+
+        def send(self, params, *, timeout_seconds, request_error, schema=None):
+            sent.append(params)
+            text = '{"rows": []}' if len(sent) in (1, 3) else '{"rows": [{"id": 1, "label": "x"}]}'
+            return ap.as_chat_completion(_message(text))
+
+    monkeypatch.setattr(ap, "AnthropicTransport", FakeTransport)
+    client = _client(
+        reasoning_effort="medium",
+        task_reasoning_efforts=(("answer", "high"),),
+        repair_reasoning_effort="low",
+    )
+    client.timing_path = tmp_path / "anthropic_efforts.jsonl"
+
+    def validate(ans):
+        if not ans["rows"]:
+            raise ValueError("need rows")
+
+    assert client.complete_json(system_prompt="Task", user_payload={"x": 1}, validate=validate, response_schema=SCHEMA) == {
+        "rows": [{"id": 1, "label": "x"}]
+    }
+    assert [p["output_config"]["effort"] for p in sent] == ["high", "low"]
+
+    assert client.complete_json(
+        system_prompt="Task", user_payload={"x": 1}, validate=validate, response_schema=SCHEMA, reasoning_effort="xhigh"
+    ) == {"rows": [{"id": 1, "label": "x"}]}
+    assert [p["output_config"]["effort"] for p in sent[2:]] == ["xhigh", "xhigh"]
+    rows = [json.loads(line) for line in client.timing_path.read_text(encoding="utf-8").splitlines()]
+    assert [r["reasoning_effort"] for r in rows] == ["high", "low", "xhigh", "xhigh"]

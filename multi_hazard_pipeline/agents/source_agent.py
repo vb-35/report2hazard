@@ -87,9 +87,21 @@ def split_source_chunks(chunks: list[dict[str, Any]], max_chars: int) -> list[di
         while start < len(text):
             end = min(start + max_chars, len(text))
             if end < len(text):
-                boundary = text.rfind(" ", start + max_chars // 2, end)
-                if boundary >= start:
-                    end = boundary + 1
+                floor = start + max_chars // 2
+                sentence_end = max(
+                    (
+                        pos + len(sep)
+                        for sep in (". ", "! ", "? ", "; ")
+                        if (pos := text.rfind(sep, floor, end)) >= floor
+                    ),
+                    default=-1,
+                )
+                if sentence_end > start:
+                    end = sentence_end
+                else:
+                    boundary = text.rfind(" ", floor, end)
+                    if boundary >= start:
+                        end = boundary + 1
             result.append(chunk | {
                 "chunk_id": f"{chunk['chunk_id']}-part-{part:04d}",
                 "parent_chunk_id": chunk["chunk_id"],
@@ -100,13 +112,206 @@ def split_source_chunks(chunks: list[dict[str, Any]], max_chars: int) -> list[di
     return result
 
 
+def _group_pdf_words_into_lines(words: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group pdfplumber word boxes into visual horizontal lines ordered top-to-bottom."""
+    ordered = sorted(words, key=lambda word: (float(word["top"]), float(word["x0"])))
+    lines: list[list[dict[str, Any]]] = []
+    line_bounds: list[tuple[float, float]] = []
+    for word in ordered:
+        top, bottom = float(word["top"]), float(word["bottom"])
+        if lines:
+            prev_top, prev_bottom = line_bounds[-1]
+            overlap = min(bottom, prev_bottom) - max(top, prev_top)
+            min_height = max(1.0, min(bottom - top, prev_bottom - prev_top))
+            if abs(top - prev_top) <= 3.5 or overlap >= 0.4 * min_height:
+                lines[-1].append(word)
+                line_bounds[-1] = (min(prev_top, top), max(prev_bottom, bottom))
+                continue
+        lines.append([word])
+        line_bounds.append((top, bottom))
+    for line in lines:
+        line.sort(key=lambda word: float(word["x0"]))
+    return lines
+
+
+def _find_band_gutter(
+    band_lines: list[list[dict[str, Any]]],
+    page_width: float,
+) -> tuple[float, float] | None:
+    """Return the widest vertical empty gutter (x0, x1) near the middle of the page, if any."""
+    min_gutter = max(14.0, 0.025 * page_width)
+    intervals = sorted((float(word["x0"]), float(word["x1"])) for line in band_lines for word in line)
+    if len(intervals) < 2:
+        return None
+    merged: list[list[float]] = [[intervals[0][0], intervals[0][1]]]
+    for x0, x1 in intervals[1:]:
+        if x0 <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], x1)
+        else:
+            merged.append([x0, x1])
+    best: tuple[float, float] | None = None
+    best_width = 0.0
+    for left, right in zip(merged, merged[1:]):
+        gx0, gx1 = left[1], right[0]
+        width = gx1 - gx0
+        center = (gx0 + gx1) / 2.0
+        if width >= min_gutter and 0.30 * page_width <= center <= 0.70 * page_width and width > best_width:
+            best = (gx0, gx1)
+            best_width = width
+    return best
+
+
+def _has_tabular_subcolumns(side_lines: list[list[dict[str, Any]]], min_gutter: float) -> bool:
+    """Reject a side that itself splits into aligned sub-columns (multi-column borderless table)."""
+    if len(side_lines) < 2:
+        return False
+    intervals = sorted((float(word["x0"]), float(word["x1"])) for line in side_lines for word in line)
+    merged: list[list[float]] = [[intervals[0][0], intervals[0][1]]]
+    for x0, x1 in intervals[1:]:
+        if x0 <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], x1)
+        else:
+            merged.append([x0, x1])
+    for left, right in zip(merged, merged[1:]):
+        if right[0] - left[1] >= min_gutter:
+            split_x = (left[1] + right[0]) / 2.0
+            sub_left = [words for line in side_lines if (words := [w for w in line if float(w["x1"]) <= split_x])]
+            sub_right = [words for line in side_lines if (words := [w for w in line if float(w["x0"]) >= split_x])]
+            if len(sub_left) >= 2 and len(sub_right) >= 2:
+                return True
+    return False
+
+
+def _line_span(line: list[dict[str, Any]]) -> tuple[float, float, float]:
+    top = min(float(word["top"]) for word in line)
+    bottom = max(float(word["bottom"]) for word in line)
+    return top, bottom, max(1.0, bottom - top)
+
+
+def _extract_pdf_page_text(page: Any) -> str:
+    """Extract PDF page text, de-interleaving side-by-side multi-line blocks (e.g. captions/columns)."""
+    page_width = float(getattr(page, "width", 0) or 0)
+    if page_width <= 0 or not hasattr(page, "extract_words"):
+        return page.extract_text() or ""
+    try:
+        words = page.extract_words()
+    except Exception:
+        return page.extract_text() or ""
+    if not words:
+        return page.extract_text() or ""
+    lines = _group_pdf_words_into_lines(words)
+    if len(lines) < 2:
+        return page.extract_text() or ""
+
+    min_gutter = max(14.0, 0.025 * page_width)
+    table_bboxes: list[tuple[float, float, float, float]] | None = None
+
+    def overlaps_table(band_lines: list[list[dict[str, Any]]]) -> bool:
+        nonlocal table_bboxes
+        if table_bboxes is None:
+            table_bboxes = []
+            if hasattr(page, "find_tables"):
+                try:
+                    for table in page.find_tables() or []:
+                        rows = table.extract() or []
+                        if len(rows) >= 2 and max((len(r) for r in rows), default=0) >= 2:
+                            table_bboxes.append(tuple(float(v) for v in table.bbox))
+                except Exception:
+                    table_bboxes = []
+        if not table_bboxes:
+            return False
+        band_top = min(float(w["top"]) for line in band_lines for w in line)
+        band_bottom = max(float(w["bottom"]) for line in band_lines for w in line)
+        band_x0 = min(float(w["x0"]) for line in band_lines for w in line)
+        band_x1 = max(float(w["x1"]) for line in band_lines for w in line)
+        for tx0, ttop, tx1, tbottom in table_bboxes:
+            v_overlap = min(band_bottom, tbottom) - max(band_top, ttop)
+            h_overlap = min(band_x1, tx1) - max(band_x0, tx0)
+            if v_overlap > 0 and h_overlap > 0:
+                return True
+        return False
+
+    emitted: list[str] = []
+    had_multicolumn = False
+    index = 0
+    while index < len(lines):
+        gutter = _find_band_gutter([lines[index]], page_width)
+        if gutter is None:
+            emitted.append(" ".join(word["text"] for word in lines[index]))
+            index += 1
+            continue
+
+        band = [lines[index]]
+        init_split_x = (gutter[0] + gutter[1]) / 2.0
+        last_left = [word for word in lines[index] if float(word["x1"]) <= init_split_x]
+        last_right = [word for word in lines[index] if float(word["x0"]) >= init_split_x]
+        end_index = index + 1
+        while end_index < len(lines):
+            candidate = lines[end_index]
+            next_gutter = _find_band_gutter(band + [candidate], page_width)
+            if next_gutter is None:
+                break
+            split_x = (next_gutter[0] + next_gutter[1]) / 2.0
+            c_left = [word for word in candidate if float(word["x1"]) <= split_x]
+            c_right = [word for word in candidate if float(word["x0"]) >= split_x]
+            c_top, _, _ = _line_span(candidate)
+            if c_left and c_right:
+                _, prev_bottom, prev_height = _line_span(band[-1])
+                if c_top - prev_bottom > max(24.0, 2.5 * prev_height):
+                    break
+                last_left = c_left
+                last_right = c_right
+            else:
+                ref_line = last_left if c_left else last_right
+                _, ref_bottom, ref_height = _line_span(ref_line)
+                if c_top - ref_bottom > max(8.0, 1.0 * ref_height):
+                    break
+                if c_left:
+                    last_left = c_left
+                else:
+                    last_right = c_right
+            band.append(candidate)
+            gutter = next_gutter
+            end_index += 1
+
+        split_x = (gutter[0] + gutter[1]) / 2.0
+        left_lines = [words for line in band if (words := [w for w in line if float(w["x1"]) <= split_x])]
+        right_lines = [words for line in band if (words := [w for w in line if float(w["x0"]) >= split_x])]
+        is_prose_columns = (
+            len(left_lines) >= 2
+            and len(right_lines) >= 2
+            and sum(len(line) for line in left_lines) >= 4
+            and sum(len(line) for line in right_lines) >= 4
+            and max(len(line) for line in left_lines) >= 3
+            and max(len(line) for line in right_lines) >= 3
+            and not _has_tabular_subcolumns(left_lines, min_gutter)
+            and not _has_tabular_subcolumns(right_lines, min_gutter)
+            and not overlaps_table(band)
+        )
+        if is_prose_columns:
+            had_multicolumn = True
+            for side in (left_lines, right_lines):
+                for line in side:
+                    emitted.append(" ".join(word["text"] for word in line))
+            index = end_index
+        else:
+            emitted.append(" ".join(word["text"] for word in lines[index]))
+            index += 1
+
+    if not had_multicolumn:
+        return page.extract_text() or ""
+    return "\n".join(emitted)
+
+
 def extract_pdf(path: Path, doc_id: str, next_id: int) -> tuple[list[dict[str, Any]], int]:
     chunks: list[dict[str, Any]] = []
-    fallback_reader = PdfReader(str(path))
+    fallback_reader: PdfReader | None = None
     with pdfplumber.open(path) as pdf:
         for page_index, page in enumerate(pdf.pages, start=1):
-            text = normalize_text(page.extract_text() or "")
+            text = normalize_text(_extract_pdf_page_text(page))
             if not text:
+                if fallback_reader is None:
+                    fallback_reader = PdfReader(str(path))
                 text = normalize_text(fallback_reader.pages[page_index - 1].extract_text() or "")
             if not text:
                 continue

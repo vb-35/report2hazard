@@ -9,10 +9,12 @@ from __future__ import annotations
 import json
 import ssl
 from http.client import IncompleteRead
+from threading import Lock
 from types import SimpleNamespace
 from typing import Any
 from urllib import error, request
 
+from .config import SHARED_PAYLOAD_KEYS
 from .errors import PipelineError
 
 DEFAULT_MAX_TOKENS = 64000  # the Messages API requires max_tokens; streaming keeps long answers within HTTP timeouts
@@ -31,8 +33,7 @@ TRANSIENT_ERRORS = {"overloaded_error", "api_error", "rate_limit_error", "timeou
 # Prompt caching. Payload keys that are identical across the calls of one task (e.g. every segment placement of a
 # run) are sent first, after the system prompt, and cached for an hour: segment calls are several minutes apart.
 # The rest of the payload follows the images and is cached for 5 minutes, which serves validation retries and repairs.
-SHARED_PAYLOAD_KEYS = ("candidates", "methods", "point_tokens", "spatial_preflight", "acquisition_providers",
-                       "frame", "segments", "unresolved_quoted_names", "unresolved_names", "providers")
+# SHARED_PAYLOAD_KEYS is imported from .config so Anthropic and OpenAI-compatible transports stay in sync.
 LONG_CACHE = {"type": "ephemeral", "ttl": "1h"}
 SHORT_CACHE = {"type": "ephemeral"}
 
@@ -194,7 +195,7 @@ def request_params(chat: dict[str, Any], *, model: str, effort: str | None,
 
 
 def _split_payload(text: str) -> tuple[str, str]:
-    """Split a compact JSON object into its shared keys and the rest, both compact JSON in the original key order."""
+    """Split a compact JSON object into its shared keys (in deterministic order) and the rest."""
     import json
 
     from .payloads import compact_json
@@ -205,10 +206,10 @@ def _split_payload(text: str) -> tuple[str, str]:
         return "", text
     if not isinstance(payload, dict):
         return "", text
-    shared = {k: v for k, v in payload.items() if k in SHARED_PAYLOAD_KEYS}
-    if not shared:
+    shared = {k: payload[k] for k in SHARED_PAYLOAD_KEYS if k in payload}
+    if not shared or len(shared) == len(payload):
         return "", text
-    rest = {k: v for k, v in payload.items() if k not in SHARED_PAYLOAD_KEYS}
+    rest = {k: v for k, v in payload.items() if k not in shared}
     return ("Shared context (the same for every call of this task): " + compact_json(shared),
             "This call: " + compact_json(rest))
 
@@ -257,14 +258,17 @@ class AnthropicTransport:
              schema: dict[str, Any] | None = None) -> dict[str, Any]:
         """Send one request. A schema the API finds too complex to enforce is given in the prompt instead."""
         key = _schema_key(schema)
-        if key in _PROMPT_ONLY_SCHEMAS:
+        with _SCHEMA_LOCK:
+            prompt_only = key in _PROMPT_ONLY_SCHEMAS
+        if prompt_only:
             params = _schema_in_prompt(params, schema)
         try:
             return self._send(params, timeout_seconds=timeout_seconds, request_error=request_error)
         except request_error as exc:
-            if key is None or key in _PROMPT_ONLY_SCHEMAS or not _schema_too_complex(str(exc)):
+            if key is None or prompt_only or not _schema_too_complex(str(exc)):
                 raise
-            _PROMPT_ONLY_SCHEMAS.add(key)
+            with _SCHEMA_LOCK:
+                _PROMPT_ONLY_SCHEMAS.add(key)
             return self._send(_schema_in_prompt(params, schema), timeout_seconds=timeout_seconds,
                               request_error=request_error)
 
@@ -354,8 +358,28 @@ class AnthropicTransport:
 # Schemas the API refused to compile (too many unions or optional fields, "too complex"). Requests with them describe
 # the schema in the system prompt; the pipeline still validates every answer against the full schema and repairs it.
 _PROMPT_ONLY_SCHEMAS: set[str] = set()
+_SCHEMA_LOCK = Lock()
 SCHEMA_LIMIT_MARKERS = ("schema is too complex", "too many parameters with union types", "too many optional",
                         "exponential compilation cost")
+
+
+def _normalize_schema_for_key(node: Any) -> Any:
+    """Replace per-call enum literals and unsupported constraints so structurally identical schemas share a cache key."""
+    if isinstance(node, list):
+        return [_normalize_schema_for_key(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    normalized: dict[str, Any] = {}
+    for key, value in node.items():
+        if key in UNSUPPORTED_KEYWORDS:
+            continue
+        if key == "enum" and isinstance(value, list):
+            normalized[key] = sorted({"null" if item is None else "value" for item in value})
+        elif key in {"properties", "$defs", "definitions", "patternProperties"} and isinstance(value, dict):
+            normalized[key] = {name: _normalize_schema_for_key(item) for name, item in value.items()}
+        else:
+            normalized[key] = _normalize_schema_for_key(value)
+    return normalized
 
 
 def _schema_key(schema: dict[str, Any] | None) -> str | None:
@@ -364,7 +388,11 @@ def _schema_key(schema: dict[str, Any] | None) -> str | None:
     import hashlib
     import json
 
-    return hashlib.sha256(json.dumps(schema, sort_keys=True).encode("utf-8")).hexdigest()
+    normalized = {
+        "name": schema.get("name"),
+        "schema": _normalize_schema_for_key(schema.get("schema", schema)),
+    }
+    return hashlib.sha256(json.dumps(normalized, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _schema_too_complex(message: str) -> bool:

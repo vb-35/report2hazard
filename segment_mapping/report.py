@@ -233,6 +233,18 @@ def search_text(run: Run, pattern: str, context: int = 1, page: int | None = Non
 
 _CHARMAP = str.maketrans({"‐": "-", "‑": "-", "–": "-", "—": "-", "„": '"', "“": '"', "”": '"', "«": '"', "»": '"',
                           "‚": "'", "‘": "'", "’": "'", "­": "-", " ": " "})
+_LINE_HYPHEN = r"[-\u2010\u2011\u00ad]"
+
+
+def _clean(text: str) -> str:
+    """Whitespace-normalized and line-break de-hyphenated text, preserving original punctuation."""
+    text = re.sub(r"(?<=[^\W\d_])" + _LINE_HYPHEN + r"\s*\n\s*(?=[a-zäöüßàâçéèêëîïôûù])", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _soft_clean(text: str) -> str:
+    """Remove soft line-break hyphens kept as 'Zubrin- ger' in already re-flowed text, preserving punctuation."""
+    return re.sub(r"(?<=[^\W\d_])" + _LINE_HYPHEN + r"\s+(?=[a-zäöüßàâçéèêëîïôûù])", "", text)
 
 
 def _normalize(text: str) -> str:
@@ -252,12 +264,13 @@ def _squash(text: str) -> str:
 
 
 class _Compact:
-    """Whitespace- and quote-mark-free view of a normalized string with index mapping back to it."""
+    """Whitespace- and quote-mark-free matching view with index mapping back to the un-charmapped display string."""
 
-    def __init__(self, norm: str, skip: str = '"'):
-        self.norm = norm
-        self.pos = [i for i, c in enumerate(norm) if not c.isspace() and c not in skip]
-        self.s = "".join(norm[i] for i in self.pos)
+    def __init__(self, display: str, skip: str = '"'):
+        self.norm = display
+        folded = display.translate(_CHARMAP)
+        self.pos = [i for i, c in enumerate(folded) if not c.isspace() and c not in skip]
+        self.s = "".join(folded[i] for i in self.pos)
 
     def find(self, needle: str, start: int = 0) -> int:
         return self.s.find(_squash(_normalize(needle)), start)
@@ -288,8 +301,8 @@ def _page_views(run: Run):
     if cache is None:
         pages = run.pages()
         boiler = _boilerplate(pages)
-        cache = [(p, _Compact(_normalize(p["text"])), _normalize(_strip_boilerplate(p["text"], boiler)),
-                  _Compact(_soft(_normalize(p["text"])))) for p in pages]
+        cache = [(p, _Compact(_clean(p["text"])), _clean(_strip_boilerplate(p["text"], boiler)),
+                  _Compact(_soft_clean(_clean(p["text"])))) for p in pages]
         run._page_views = cache
     return cache
 
@@ -307,7 +320,8 @@ def closest_passage(run: Run, text: str, pdf_page: int | None = None, min_ratio:
     for p, *_ in _page_views(run):
         if pdf_page and p["pdf_page"] != int(pdf_page):
             continue
-        words = _soft(_normalize(p["text"])).split()
+        raw_words = _soft_clean(_clean(p["text"])).split()
+        words = [w.translate(_CHARMAP) for w in raw_words]
         matcher = SequenceMatcher(autojunk=False)
         matcher.set_seq2(target)
         for size in {max(1, n - 1), n, n + 1}:
@@ -318,7 +332,7 @@ def closest_passage(run: Run, text: str, pdf_page: int | None = None, min_ratio:
                     continue
                 ratio = matcher.ratio()
                 if ratio >= min_ratio and (best is None or ratio > best["ratio"]):
-                    best = dict(text=window, pdf_page=p["pdf_page"], ratio=round(ratio, 3))
+                    best = dict(text=" ".join(raw_words[i:i + size]), pdf_page=p["pdf_page"], ratio=round(ratio, 3))
     return best
 
 
@@ -364,7 +378,7 @@ def resolve_quote(run: Run, q: dict | str) -> dict:
     for (p1, _, s1, _a), (p2, _, s2, _b) in zip(views, views[1:]):
         if want is not None and want not in (p1["pdf_page"], p2["pdf_page"]):
             continue
-        joined = _Compact(_soft(s1 + " " + s2))
+        joined = _Compact(_soft_clean(s1 + " " + s2))
         span = locate(joined, True)
         if span:
             return dict(text=joined.slice(*span), pdf_page=p1["pdf_page"], pdf_page_end=p2["pdf_page"],
@@ -392,7 +406,7 @@ TOLERANT_MIN_CHARS = 30  # shorter quotations must match exactly
 def _loose_views(run: Run):
     cache = getattr(run, "_loose_views", None)
     if cache is None:
-        cache = [(p, _Compact(_soft(_normalize(p["text"])), skip=_LOOSE_SKIP)) for p, *_ in _page_views(run)]
+        cache = [(p, _Compact(_soft_clean(_clean(p["text"])), skip=_LOOSE_SKIP)) for p, *_ in _page_views(run)]
         run._loose_views = cache
     return cache
 
@@ -464,7 +478,7 @@ def _tolerant_match(run: Run, text: str, want: int | None) -> dict | None:
         if want is not None and want not in (p1["pdf_page"], p2["pdf_page"]):
             continue
         tail = re.sub(r"\s*\b(?:Seite|Page|Pagina|S\.)\s*\d{1,4}\s*$", "", s1, flags=re.I)
-        joined = _Compact(_soft(tail + " " + s2), skip=_LOOSE_SKIP)
+        joined = _Compact(_soft_clean(tail + " " + s2), skip=_LOOSE_SKIP)
         a = joined.s.find(needle)
         if a >= 0:
             return found(p1, joined.slice(a, a + len(needle)), "loose", pdf_page_end=p2["pdf_page"],
@@ -592,6 +606,28 @@ def pages_from_pipeline(run_dir) -> list[dict]:
     return pages
 
 
+def _extract_pdf_tables(run: Run) -> list[dict]:
+    """Extract tables from the report PDF with pdfplumber when available, returning [] on any failure."""
+    raw_report = run.config.get("report")
+    if not raw_report:
+        return []
+    pdf_path = run.report_path
+    if not (pdf_path.is_file() and pdf_path.suffix.lower() == ".pdf"):
+        return []
+    tables = []
+    try:
+        import pdfplumber
+
+        with pdfplumber.open(str(pdf_path)) as pdf:
+            for i, p in enumerate(pdf.pages):
+                for k, tb in enumerate(p.extract_tables() or []):
+                    if tb and len(tb) > 1:
+                        tables.append(dict(pdf_page=i + 1, printed_page=run.printed(i + 1), index=k, rows=tb))
+    except Exception:
+        return []
+    return tables
+
+
 def import_text(run: Run, pages: list[dict]) -> dict:
     """Use already extracted report text (e.g. from the pipeline) instead of reading the PDF. No figures are extracted."""
     run.ensure_dirs()
@@ -621,7 +657,8 @@ def import_text(run: Run, pages: list[dict]) -> dict:
         out.append(rec)
     write_json(run.dir / REPORT_TEXT, out)
     write_json(run.raw / "report_images.json", [])
-    write_json(run.raw / "report_tables.json", [])
+    tables = _extract_pdf_tables(run)
+    write_json(run.raw / "report_tables.json", tables)
     caps = _captions(run, texts)
     write_json(run.raw / "report_captions.json", caps)
-    return dict(pages=len(out), offset=run.page_offset, captions=len(caps))
+    return dict(pages=len(out), offset=run.page_offset, captions=len(caps), tables=len(tables))

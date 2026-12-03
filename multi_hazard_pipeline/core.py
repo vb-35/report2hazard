@@ -103,6 +103,17 @@ def normalize_text(value: str) -> str:
 DOUBLE_QUOTE_MARKS = '"\u00ab\u00bb\u201c\u201d\u201e\u201f\u275d\u275e\u276e\u276f\u301d\u301e\u301f\uff02'
 _REMOVE_DOUBLE_QUOTES = str.maketrans("", "", DOUBLE_QUOTE_MARKS)
 _INCH_MARK = re.compile(r'(?<![\w.,' + re.escape(DOUBLE_QUOTE_MARKS) + r'])(\d+(?:[.,]\d+)?)"(?!\w)')
+_TOLERANT_QUOTE_FOLDS = str.maketrans({
+    "\u2010": "-",  # hyphen
+    "\u2011": "-",  # non-breaking hyphen
+    "\u2013": "-",  # en dash
+    "\u2014": "-",  # em dash
+    "\u00ad": "-",  # soft hyphen
+    "\u201a": "'",  # single low-9 quotation mark
+    "\u2018": "'",  # left single quotation mark
+    "\u2019": "'",  # right single quotation mark
+})
+_SOFT_LINE_HYPHEN = re.compile(r"(?<=[^\W\d_])-\s+(?=[a-zäöüßàâçéèêëîïôûù])")
 
 
 def _preserve_inch_marks(value: str) -> str:
@@ -115,24 +126,27 @@ def model_text(value: str) -> str:
     return _preserve_inch_marks(value).translate(_REMOVE_DOUBLE_QUOTES)
 
 
-def restore_source_quote(text: str, quote: str) -> str | None:
-    """Resolve a model-facing quote to an original substring, rejecting ambiguous restorations."""
-    text, quote = normalize_text(text), normalize_text(quote)
-    if quote and quote.casefold() in text.casefold():
-        return quote
-    needle = normalize_text(model_text(quote)).casefold()
-    if not needle:
-        return None
-    characters, offsets = [], []
-    for index, character in enumerate(_preserve_inch_marks(text)):
-        if character in DOUBLE_QUOTE_MARKS:
+def _build_cleaned_view(
+    folded_text: str, skip_indices: set[int] | frozenset[int] = frozenset(),
+) -> tuple[str, list[int]]:
+    characters: list[str] = []
+    offsets: list[int] = []
+    for index, character in enumerate(folded_text):
+        if index in skip_indices or character in DOUBLE_QUOTE_MARKS:
             continue
         if character == " " and (not characters or characters[-1] == " "):
             continue
         for folded in character.casefold():
             characters.append(folded)
             offsets.append(index)
-    cleaned = "".join(characters)
+    return "".join(characters), offsets
+
+
+def _find_unique_restoration(
+    text: str, cleaned: str, offsets: list[int], needle: str,
+) -> tuple[str | None, bool]:
+    if not needle:
+        return None, False
     matches: set[str] = set()
     start = cleaned.find(needle)
     while start >= 0:
@@ -143,9 +157,61 @@ def restore_source_quote(text: str, quote: str) -> str | None:
             right += 1
         matches.add(text[left:right])
         if len(matches) > 1:
-            return None
+            return None, True
         start = cleaned.find(needle, start + 1)
-    return next(iter(matches), None)
+    return next(iter(matches), None), False
+
+
+def restore_source_quote(text: str, quote: str) -> str | None:
+    """Resolve a model-facing quote to an original substring, rejecting ambiguous restorations."""
+    text, quote = normalize_text(text), normalize_text(quote)
+    if quote and quote.casefold() in text.casefold():
+        return quote
+    needle = normalize_text(model_text(quote)).casefold()
+    if not needle:
+        return None
+    preserved = _preserve_inch_marks(text)
+    cleaned, offsets = _build_cleaned_view(preserved)
+    restored, ambiguous = _find_unique_restoration(text, cleaned, offsets, needle)
+    if restored is not None or ambiguous:
+        return restored
+
+    # Safe fallback for typographic dashes/apostrophes and PDF soft line-break hyphens.
+    folded_source = preserved.translate(_TOLERANT_QUOTE_FOLDS)
+    hyphen_skips = {
+        index
+        for match in _SOFT_LINE_HYPHEN.finditer(folded_source)
+        for index in range(match.start(), match.end())
+    }
+    tolerant_cleaned, tolerant_offsets = _build_cleaned_view(folded_source, hyphen_skips)
+    tolerant_needle = normalize_text(
+        _SOFT_LINE_HYPHEN.sub("", model_text(quote).translate(_TOLERANT_QUOTE_FOLDS))
+    ).casefold()
+    restored, ambiguous = _find_unique_restoration(text, tolerant_cleaned, tolerant_offsets, tolerant_needle)
+    if restored is not None or ambiguous:
+        return restored
+
+    trimmed_needle = tolerant_needle.rstrip(".,;: ")
+    if trimmed_needle and trimmed_needle != tolerant_needle and len(trimmed_needle) >= 8:
+        restored, ambiguous = _find_unique_restoration(text, tolerant_cleaned, tolerant_offsets, trimmed_needle)
+        if restored is not None or ambiguous:
+            return restored
+
+    if "\u00ad" in text or "\u00ad" in quote:
+        soft_skips = hyphen_skips | {index for index, ch in enumerate(text) if ch == "\u00ad"}
+        soft_cleaned, soft_offsets = _build_cleaned_view(folded_source, soft_skips)
+        soft_needle = normalize_text(
+            _SOFT_LINE_HYPHEN.sub("", model_text(quote.replace("\u00ad", "")).translate(_TOLERANT_QUOTE_FOLDS))
+        ).casefold()
+        restored, ambiguous = _find_unique_restoration(text, soft_cleaned, soft_offsets, soft_needle)
+        if restored is not None or ambiguous:
+            return restored
+        trimmed_soft = soft_needle.rstrip(".,;: ")
+        if trimmed_soft and trimmed_soft != soft_needle and len(trimmed_soft) >= 8:
+            restored, ambiguous = _find_unique_restoration(text, soft_cleaned, soft_offsets, trimmed_soft)
+            if restored is not None or ambiguous:
+                return restored
+    return None
 
 
 def canonicalize_controlled_value(value: Any, allowed: tuple[str, ...], aliases: dict[str, str]) -> Any:

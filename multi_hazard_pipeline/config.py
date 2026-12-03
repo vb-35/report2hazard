@@ -92,6 +92,22 @@ def api_base_url_from_env() -> str:
 
 
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+# Payload keys that stay identical across the calls of one task (e.g. every segment placement or classification
+# batch of a run). Putting them first in deterministic order maximizes prefix/KV caching across providers.
+SHARED_PAYLOAD_KEYS = (
+    "candidates",
+    "methods",
+    "point_tokens",
+    "spatial_preflight",
+    "acquisition_providers",
+    "frame",
+    "segments",
+    "unresolved_quoted_names",
+    "unresolved_names",
+    "providers",
+    "terminology_mappings",
+    "controlled_labels",
+)
 
 # ---------------------------------------------------------------------------------------------- model providers
 # Every model service is one profile in llm_providers.toml (project folder); llm_providers.local.toml, which git
@@ -399,6 +415,13 @@ class LLMConfig:
     # value, so that provider uses 64000). A cap ends runaway generations that a server keeps running after the
     # client has disconnected.
     max_output_tokens: int | None = None
+    # Stream OpenAI-compatible HTTP responses so stalled/runaway generations can be aborted early and timeouts close
+    # the connection cleanly instead of leaving requests running on the server.
+    stream: bool = True
+    # Optional per-task reasoning-effort overrides, e.g. (("localization_evidence", "low"), ("localization_review", "low")).
+    task_reasoning_efforts: tuple[tuple[str, str], ...] = ()
+    # Optional reasoning-effort override used on repair retries (None keeps the task/default effort).
+    repair_reasoning_effort: str | None = None
 
     def __post_init__(self) -> None:
         provider = resolve_provider(self.provider)
@@ -412,6 +435,14 @@ class LLMConfig:
             object.__setattr__(self, "api_base_url", provider_base_url(profile))
         if self.text_endpoint is None:
             object.__setattr__(self, "text_endpoint", profile["endpoint"])
+        raw_efforts = self.task_reasoning_efforts
+        if isinstance(raw_efforts, dict):
+            normalized_efforts = tuple((str(task), None if effort is None else str(effort))
+                                       for task, effort in raw_efforts.items())
+        else:
+            normalized_efforts = tuple((str(task), None if effort is None else str(effort))
+                                       for task, effort in raw_efforts)
+        object.__setattr__(self, "task_reasoning_efforts", normalized_efforts)
 
     @property
     def profile(self) -> dict[str, Any]:
@@ -421,6 +452,19 @@ class LLMConfig:
     def api(self) -> str:
         """Wire protocol or CLI transport for this profile."""
         return self.profile["api"]
+
+    def effort_for(self, task: str | None = None, *, is_repair: bool = False, override: str | None = None) -> str | None:
+        """Resolve the effective reasoning effort for one attempt."""
+        if override:
+            chosen: str | None = override
+        elif is_repair and self.repair_reasoning_effort:
+            chosen = self.repair_reasoning_effort
+        elif task:
+            efforts = dict(self.task_reasoning_efforts)
+            chosen = efforts[task] if task in efforts else self.reasoning_effort
+        else:
+            chosen = self.reasoning_effort
+        return effective_effort(chosen, self.profile)
 
     def with_provider(self, provider: str | None, model: str | None = None) -> "LLMConfig":
         """Switch provider; model, key variable, service URL and endpoint reset to that provider's profile unless a
@@ -499,6 +543,7 @@ class PipelineConfig:
     batch_max_chars: int = 12000
     min_segment_count_before_pdf_retry: int = 10  # retained for config compatibility
     max_correction_rounds: int = 2
+    max_concurrency: int = 3
     mainly_english_threshold: float = 0.75
     language_min_confidence: float = 0.80
     language_min_margin: float = 0.20
@@ -508,6 +553,8 @@ class PipelineConfig:
         for name in ("mainly_english_threshold", "language_min_confidence", "language_min_margin"):
             if not 0 <= getattr(self, name) <= 1:
                 raise ValueError(f"{name} must be between 0 and 1")
+        if not isinstance(self.max_concurrency, int) or isinstance(self.max_concurrency, bool) or self.max_concurrency < 1:
+            raise ValueError("max_concurrency must be an integer >= 1")
 
     def controlled_labels(self) -> dict[str, list[str]]:
         return {
@@ -515,6 +562,21 @@ class PipelineConfig:
             "interaction_type": list(self.interaction_types),
             "sediment_transport_phase": list(self.sediment_transport_phases),
         }
+
+
+def effective_concurrency(config: PipelineConfig, client: Any) -> int:
+    """Concurrent HTTP request limit for a run: 1 for CLI/mock clients, else config.max_concurrency."""
+    from .llm import ChatClient
+
+    if config.max_concurrency <= 1 or not isinstance(client, ChatClient):
+        return 1
+    if client.config.api in CLI_APIS:
+        return 1
+    if type(client)._post is not ChatClient._post or type(client).complete_json is not ChatClient.complete_json:
+        return 1
+    if "_post" in vars(client) or "complete_json" in vars(client):
+        return 1
+    return config.max_concurrency
 
 
 DEFAULT_CONFIG = PipelineConfig()

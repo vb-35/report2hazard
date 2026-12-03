@@ -300,7 +300,7 @@ def classification_correction_ids(
     previous: dict[str, Any], revised: dict[str, Any], issues: list[dict[str, Any]],
     previous_source: dict[str, Any], source: dict[str, Any],
 ) -> list[int]:
-    """Invalidate changed steps and their event/causal neighbors, retaining independent work."""
+    """Invalidate changed steps and their causal-graph neighbors, retaining independent work."""
     old = {row["segment"]: row for row in previous["rows"]}
     new = {row["segment"]: row for row in revised["segments"]}
     if any(not issue["segment_ids"] or not set(issue["segment_ids"]) <= set(old) for issue in issues):
@@ -315,12 +315,10 @@ def classification_correction_ids(
     affected.update(segment_id for segment_id, row in new.items()
                     if segment_id not in old or any(row[field] != old[segment_id].get(field) for field in IMMUTABLE_SEGMENT_FIELDS)
                     or any(item["chunk_id"] in changed_chunks for item in row["evidence"]))
-    # ponytail: conservatively reassess an entire event; narrow scope only if redundant classification calls matter.
     rows = list(old.values()) + list(new.values())
     while True:
-        events = {row["event"] for row in rows if row["segment"] in affected}
         expanded = affected | {row["segment"] for row in rows
-                               if row["event"] in events or affected.intersection(row["predecessor_segment_ids"])}
+                               if affected.intersection(row["predecessor_segment_ids"])}
         expanded.update(value for row in rows if row["segment"] in expanded for value in row["predecessor_segment_ids"])
         if expanded == affected:
             return sorted(set(new) & (affected | categorization_ids))
@@ -580,7 +578,7 @@ def execute_run(
             if "classified" in saved:
                 classified = saved["classified"]
             else:
-                classified = classification_agent(llm_client, segments, config)
+                classified = classification_agent(llm_client, segments, config, source=translated)
                 write_json(run_dir / "classified.json", classified)
             manifest["stages"][active_stage] = "completed"
 

@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import re
 import string
+import threading
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from ..config import DEFAULT_CONFIG, PipelineConfig
+from ..config import DEFAULT_CONFIG, PipelineConfig, effective_concurrency
 from ..core import read_json, run_lock, worker_marker, write_json
 from ..errors import PipelineError
 
@@ -51,7 +53,7 @@ Choose:
 SEGMENT_PROMPT = """
 You investigate ONE segment of an approved natural-hazard event chain using report evidence and candidate GIS
 features. Return segment, localization_status (located or unresolved), reason, event_confidence, location_confidence,
-boundary_confidence, data_requests, and parts. Use 0 parts for unresolved and 1-6 parts for located.
+boundary_confidence, parts, and data_requests. Use 0 parts for unresolved and 1-6 parts for located.
 segment.evidence lists report passages already linked to this segment (exact quotes, page IDs): read them first; they
 say where, how far and how large. The evidence_pages give the surrounding text.
 Parts may be points, lines or polygons. Choose a method from the menu and fill its args; set unused
@@ -115,19 +117,31 @@ Rules:
 7. quotes: 1-3 exact quotations in the ORIGINAL language copied from segment.evidence or the 'original' page text,
    each with its page number. Never translate or shorten inside a quote.
 8. Text fields of every part, none empty: label (short), reasoning (why this place and method), uncertainty,
-   alternatives (required when is_hypo is 1), reason_is_hypo (one sentence on why is_hypo is 0 or 1, also when it is 0,
-   e.g. "the report names this bridge and one GIS feature matches"), reason_confidence (one sentence on why that
-   confidence level, not the level word alone), rep_value (a report number used for comparison, or "").
+   alternatives (required, never empty: plausible other places/extents/readings when is_hypo=1 or
+   parameter.basis=assumption; otherwise "none identified"), reason_is_hypo (one sentence on why is_hypo is 0 or 1,
+   also when it is 0, e.g. "the report names this bridge and one GIS feature matches"), reason_confidence (one sentence
+   on why that confidence level, not the level word alone), rep_value (a report number used for comparison, or "").
 9. Record event_confidence (correct event and process), location_confidence (geographic identity), and boundary_confidence
    separately as high/medium/low/unknown at result and part level. An identified catchment does not verify an event boundary.
    Native location geometry has unknown boundary_confidence. Template reconstruction cannot have high boundary confidence.
    Catchment-wide conditions/triggers require report support for that scope. A channel process is not a whole catchment.
-10. data_requests is [] unless a missing public dataset could resolve the location. Use only provider IDs from
-    acquisition_providers; never invent URLs. Requests may be refused or fail, in which case keep the gap explicit.
+10. data_requests MUST be [] when acquisition_providers is empty, and otherwise [] unless a missing public dataset could
+    resolve the location. Use only provider IDs from acquisition_providers; never invent URLs. Requests may be refused or
+    fail, in which case keep the gap explicit.
 11. Map only this event. Incidents the report lists as further reports, at other torrents or hamlets, or elsewhere in
     the municipality belong to other events unless the evidence ties them to this stream's process: leave them out and
     name them in reason.
 If a correction is supplied, fix exactly the reported problems and keep correct parts unchanged.
+""".strip()
+
+SEGMENT_CORRECTION_INSTRUCTION = """
+CORRECTION REQUIRED: payload.correction describes concrete problems in correction.previous_answer.
+- Address EVERY item in correction.review_issues (and correction.errors); do NOT return correction.previous_answer
+  unchanged when issues remain.
+- For every missing_place or coverage issue, add a dedicated part for each missing stream, tributary, bridge, road, or
+  named place requested (up to 6 parts total), or explicitly explain in reason/reasoning why no verified candidate or
+  report evidence supports it.
+- Keep unflagged parts intact unless adjustment is needed to resolve a reported issue.
 """.strip()
 
 EVIDENCE_PROMPT = """
@@ -158,8 +172,10 @@ stations are used as the report states them on the frame's stationing, never res
 process at that place (quote_support); every stream whose bed or reach the evidence names is mapped, and fan processes
 include the main stream's fan reach (coverage); no part is more precise than the wording, e.g. a point or a single
 building for "in the area of X" or a total count placed on a village point (overprecision); no part maps an incident the
-report lists as another event or further report (attribution). deterministic_checks are problems computed by code: report each as an issue
-unless the part's reasoning already explains it.
+report lists as another event or further report (attribution). Exact quote verbatimness (including whitespace,
+hyphenation, dash and punctuation variants) is already checked by code, so only flag quote_support when a quote does
+not substantively support the mapped process or place. deterministic_checks are problems computed by code: report each
+as an issue unless the part's reasoning already explains it.
 Issues are only problems a new placement can fix. A contradiction inside the report itself (a figure legend dated
 differently from the text, two different volumes or stations for the same thing) is a source_note, not an issue:
 give the segment, part_id, the two conflicting statements and how the placement handles it. Raise it as an issue only
@@ -182,9 +198,28 @@ def split_source_notes(review: dict) -> dict:
         else:
             issues.append(issue)
     status = review.get("status", "pass")
-    if not issues and status == "revision_required" and len(issues) < len(review.get("issues") or []):
+    if issues:
+        status = "revision_required"
+    elif status == "revision_required" and len(issues) < len(review.get("issues") or []):
         status = "pass"  # every issue was a report inconsistency
     return {**review, "status": status, "issues": issues, "source_notes": notes}
+
+
+_COMPACT_RASTER_KEYS = ("name", "role", "actual_crs", "resolution", "coverage_fraction", "gap_count", "is_primary")
+
+
+def _compact_preflight(preflight: dict | None) -> dict:
+    """Strip per-pixel raster nodata gap bboxes while keeping spatial preflight metadata and warnings."""
+    if not isinstance(preflight, dict):
+        return {}
+    out = {k: v for k, v in preflight.items() if k != "rasters"}
+    if "rasters" in preflight:
+        out["rasters"] = [
+            {k: r[k] for k in _COMPACT_RASTER_KEYS if k in r}
+            for r in (preflight.get("rasters") or [])
+            if isinstance(r, dict)
+        ]
+    return out
 
 VISION_PROMPT = """
 Attached images are the figures and photographs embedded in the report (maps, profiles, photos), in image_sources
@@ -320,7 +355,8 @@ def frame_schema(cands: list[dict]) -> dict:
         "required": ["main_stream", "catchment", "receiving_river", "named_features", "chainage_anchors", "report_numbers", "notes"]}}
 
 
-def segment_schema(seg_id: int | str, cand_ids: list[str], methods: list[str], visual=False) -> dict:
+def segment_schema(seg_id: int | str, cand_ids: list[str], methods: list[str], visual=False,
+                   *, allow_data_requests: bool = True) -> dict:
     from segment_mapping.templates import ARG_KEYS
 
     num = ("min_elev_m", "max_elev_m", "max_dist_m", "length_m", "radius_m")
@@ -353,7 +389,7 @@ def segment_schema(seg_id: int | str, cand_ids: list[str], methods: list[str], v
                    # Every part needs a quote; only verified report outlines (report_outline) may come without one.
                    **({} if "report_outline" in methods else {"minItems": 1})},
         "rep_value": {"type": "string"}, "reasoning": {"type": "string", "minLength": 1},
-        "uncertainty": {"type": "string", "minLength": 1}, "alternatives": {"type": "string"},
+        "uncertainty": {"type": "string", "minLength": 1}, "alternatives": {"type": "string", "minLength": 1},
         "reason_is_hypo": {"type": "string", "minLength": 1}, "reason_confidence": {"type": "string", "minLength": 1}},
         "required": ["label", "method", "args", "parameter", "is_hypo", "confidence", "evidence_type", "quotes", "rep_value",
                      "reasoning", "uncertainty", "alternatives", "reason_is_hypo", "reason_confidence"]}
@@ -368,17 +404,20 @@ def segment_schema(seg_id: int | str, cand_ids: list[str], methods: list[str], v
         part["properties"]["visual_observations"] = {"type": "array", "maxItems": 8,
             "items": {"type": "object", "additionalProperties": False, "properties": fields, "required": list(fields)}}
         part["required"].append("visual_observations")
+    seg_prop = {"type": "integer"} if isinstance(seg_id, int) and not isinstance(seg_id, bool) else {"type": "string"}
     return {"name": "segment_placement", "strict": True, "schema": {
         "type": "object", "additionalProperties": False,
-        "properties": {"segment": {"enum": [seg_id]}, "parts": {"type": "array", "items": part, "maxItems": 6},
+        "properties": {"segment": seg_prop,
                        "localization_status": {"type": "string", "enum": ["located", "unresolved"]},
-                       "reason": {"type": "string", "minLength": 1}, **outcome_fields,
-                       "data_requests": {"type": "array", "maxItems": 2, "items": {"type": "object",
+                       "reason": {"type": "string", "minLength": 1},
+                       **outcome_fields,
+                       "parts": {"type": "array", "items": part, "maxItems": 6},
+                       "data_requests": {"type": "array", "maxItems": 2 if allow_data_requests else 0, "items": {"type": "object",
                            "additionalProperties": False, "properties": {
                                "provider": {"type": "string"}, "role": {"type": "string"},
                                "query": {"type": "string"}, "reason": {"type": "string"}},
                            "required": ["provider", "role", "query", "reason"]}}},
-        "required": ["segment", "parts", "localization_status", "reason", *outcome_fields, "data_requests"]}}
+        "required": ["segment", "localization_status", "reason", *outcome_fields, "parts", "data_requests"]}}
 
 
 def evidence_schema(seg_ids: list, pages: list[int]) -> dict:
@@ -395,13 +434,18 @@ def evidence_schema(seg_ids: list, pages: list[int]) -> dict:
         "properties": {"links": {"type": "array", "items": link}}, "required": ["links"]}}
 
 
-def review_schema(seg_ids: list) -> dict:
+def review_schema(seg_ids: list | None = None) -> dict:
+    seg_prop = (
+        {"type": "integer"}
+        if seg_ids and all(isinstance(s, int) and not isinstance(s, bool) for s in seg_ids)
+        else {"type": "string"}
+    )
     issue = {"type": "object", "additionalProperties": False,
-             "properties": {"segment": {"enum": seg_ids}, "part_id": {"type": "string"}, "code": {"type": "string"},
+             "properties": {"segment": seg_prop, "part_id": {"type": "string"}, "code": {"type": "string"},
                             "message": {"type": "string"}, "suggested_action": {"type": "string"}},
              "required": ["segment", "part_id", "code", "message", "suggested_action"]}
     note = {"type": "object", "additionalProperties": False,
-            "properties": {"segment": {"enum": seg_ids}, "part_id": {"type": "string"}, "note": {"type": "string"}},
+            "properties": {"segment": seg_prop, "part_id": {"type": "string"}, "note": {"type": "string"}},
             "required": ["segment", "part_id", "note"]}
     return {"name": "localization_review", "strict": True, "schema": {
         "type": "object", "additionalProperties": False,
@@ -440,6 +484,8 @@ class Localizer:
         self.data_refresh_pending = False
         self.required_segments = set()
         self.links: dict[str, list[dict]] = {}
+        self._lock = threading.RLock()
+        self._eval_lock = threading.RLock()
 
     # ================================================================== preparation
     def prepare(self):
@@ -455,9 +501,20 @@ class Localizer:
         self.loaded_package = pkg
         from .localization_state import input_fingerprint
 
-        self.fingerprint = input_fingerprint(self.dir, self.package, self.segments_table,
-            settings={"model": self.config.llm.model, "vision": self.vision, "network": self.allow_network,
-                      "reasoning": self.config.llm.reasoning_effort}, figure_manifest=self.figure_manifest)
+        fingerprint_settings: dict[str, Any] = {
+            "model": self.config.llm.model,
+            "vision": self.vision,
+            "network": self.allow_network,
+            "reasoning": self.config.llm.reasoning_effort,
+        }
+        if self.config.llm.task_reasoning_efforts:
+            fingerprint_settings["task_efforts"] = dict(self.config.llm.task_reasoning_efforts)
+        if self.config.llm.repair_reasoning_effort:
+            fingerprint_settings["repair_effort"] = self.config.llm.repair_reasoning_effort
+        self.fingerprint = input_fingerprint(
+            self.dir, self.package, self.segments_table,
+            settings=fingerprint_settings, figure_manifest=self.figure_manifest,
+        )
         checkpoint = self.loc / "llm" / "checkpoint.json"
         self.saved_state = None
         if self.loc.exists() and any(self.loc.iterdir()):
@@ -531,10 +588,16 @@ class Localizer:
                 self.acquisition_results.append({"status": "interrupted", "error": "Previous data acquisition was interrupted; geographic decisions invalidated"})
         self._checkpoint()
 
-    def _providers(self):
+    def _usable_providers(self) -> list[dict]:
         from segment_mapping.acquisition import acquisition_providers
 
-        return [{k: p.get(k, "") for k in ("id", "role", "provider", "name")} for p in acquisition_providers(self.loaded_package)]
+        return [p for p in acquisition_providers(self.loaded_package)
+                if self.allow_network or p.get("type") == "file"]
+
+    def _providers(self, providers: list[dict] | None = None):
+        if providers is None:
+            providers = self._usable_providers()
+        return [{k: p.get(k, "") for k in ("id", "role", "provider", "name")} for p in providers]
 
     def _execute_data_requests(self, requests):
         from segment_mapping.acquisition import acquire_source
@@ -591,11 +654,12 @@ class Localizer:
             self.build_facts()
 
     def _checkpoint(self):
-        write_json(self.loc / "llm" / "checkpoint.json", dict(fingerprint=self.fingerprint, version=1,
-            frame=getattr(self, "frame", None) or (self.saved_state or {}).get("frame"), answers=self.answers, parts=self.parts, visuals=self.visuals,
-            segment_images=self.segment_images, failures=self.failures, acquisition_results=self.acquisition_results, links=self.links,
-            data_refresh_pending=self.data_refresh_pending,
-            model_calls=self.calls, updated_at=_now()))
+        with self._lock:
+            write_json(self.loc / "llm" / "checkpoint.json", dict(fingerprint=self.fingerprint, version=1,
+                frame=getattr(self, "frame", None) or (self.saved_state or {}).get("frame"), answers=self.answers, parts=self.parts, visuals=self.visuals,
+                segment_images=self.segment_images, failures=self.failures, acquisition_results=self.acquisition_results, links=self.links,
+                data_refresh_pending=self.data_refresh_pending,
+                model_calls=self.calls, updated_at=_now()))
 
     def build_facts(self):
         from segment_mapping.facts import Facts
@@ -607,8 +671,10 @@ class Localizer:
             raise PipelineError("no stream or catchment candidates: check the package name fields and the report text")
 
     # ================================================================== model calls
-    def _call(self, name: str, prompt: str, payload: dict, schema: dict, validate, *, pages=(), source_ids=None) -> Any:
+    def _call(self, name: str, prompt: str, payload: dict, schema: dict, validate, *, pages=(), source_ids=None,
+              reasoning_effort: str | None = None) -> Any:
         from jsonschema import Draft202012Validator
+        from ..llm import ChatClient
 
         images = []
         if self.report_images:
@@ -616,8 +682,10 @@ class Localizer:
             images, payload["image_sources"] = self.report_images.attach(selected)
         if images:
             prompt += "\n\n" + VISION_PROMPT
-            self.run.config["mode"] = "vision"
-            self.run.save_config()
+            with self._lock:
+                if self.run.config.get("mode") != "vision":
+                    self.run.config["mode"] = "vision"
+                    self.run.save_config()
         else:
             prompt += ("\n\nNo images are attached to this call. Use only text; do not claim to have inspected pictures. "
                        "Set visual_observations=[] when that field is requested.")
@@ -626,21 +694,40 @@ class Localizer:
             Draft202012Validator(schema["schema"]).validate(answer)
             validate(answer)
 
-        self.calls += 1
-        self.log(f"  model call {self.calls}: {name}")
+        extra_kwargs: dict[str, Any] = {}
+        if images:
+            extra_kwargs["images"] = images
+        if isinstance(self.client, ChatClient):
+            task_name = schema["name"]
+            effort_override = reasoning_effort
+            if effort_override is None:
+                cfg_efforts = dict(self.config.llm.task_reasoning_efforts)
+                if task_name in cfg_efforts and self.client.config.effort_for(task_name) != self.config.llm.effort_for(task_name):
+                    effort_override = self.config.llm.effort_for(task_name)
+            if effort_override is not None:
+                extra_kwargs["reasoning_effort"] = effort_override
+
+        with self._lock:
+            self.calls += 1
+            call_num = self.calls
+            self.log(f"  model call {call_num}: {name}")
         try:
             out = self.client.complete_json(system_prompt=prompt, user_payload=payload, validate=check, response_schema=schema,
-                                            **({"images": images} if images else {}))
+                                            **extra_kwargs)
         except PipelineError as exc:
             # One smaller, lower-reasoning retry only for incomplete generations, after normal client retries.
             from dataclasses import replace
-            from ..llm import ChatClient
 
             if "incomplete" not in str(exc).lower() or not isinstance(self.client, ChatClient):
                 raise
-            recovery = ChatClient(api_key=self.client.api_key, config=replace(self.client.config, reasoning_effort="low", retries=1))
+            recovery = ChatClient(
+                api_key=self.client.api_key,
+                config=replace(self.client.config, reasoning_effort="low", task_reasoning_efforts=(),
+                               repair_reasoning_effort="low", retries=1),
+            )
             recovery.timing_path = self.client.timing_path
-            self.calls += 1
+            with self._lock:
+                self.calls += 1
             retry_payload = deepcopy(payload)
             for key in ("evidence_pages", "pages"):
                 for page in retry_payload.get(key, []):
@@ -658,16 +745,25 @@ class Localizer:
         return [dict(page=n, printed_page=by[n]["printed_page"], english=(by[n].get("translated_text") or by[n]["text"])[:chars],
                      original=by[n]["text"][:chars]) for n in numbers if n in by]
 
-    def _verify_quote(self, page, text) -> str | None:
+    def _verify_quote(self, page, text, *, fix_quote: dict | None = None) -> str | None:
         from segment_mapping.report import closest_passage, resolve_quote
 
-        q = resolve_quote(self.run, {"text": text, "pdf_page": page} if page else {"text": text})
-        if not q["verified"]:
-            near = closest_passage(self.run, text, page) or (closest_passage(self.run, text) if page else None)
-            hint = (f"; the closest report text (page {near['pdf_page']}) is: {near['text'][:300]!r}: copy that wording"
-                    if near else "")
-            return f"quote not found in the report text (page {page}): {text[:70]!r}; copy it exactly from the 'original' text{hint}"
+        with self._eval_lock:
+            q = resolve_quote(self.run, {"text": text, "pdf_page": page} if page else {"text": text})
+            if not q["verified"]:
+                near = closest_passage(self.run, text, page) or (closest_passage(self.run, text) if page else None)
+                hint = (f"; the closest report text (page {near['pdf_page']}) is: {near['text'][:300]!r}: copy that wording"
+                        if near else "")
+                return f"quote not found in the report text (page {page}): {text[:70]!r}; copy it exactly from the 'original' text{hint}"
         if not q.get("page_hint_ok", True):
+            valid_pages = {p["pdf_page"] for p in self.pages}
+            resolved_page = q.get("pdf_page")
+            if fix_quote is not None and resolved_page in valid_pages:
+                if "page" in fix_quote or "pdf_page" not in fix_quote:
+                    fix_quote["page"] = resolved_page
+                if "pdf_page" in fix_quote:
+                    fix_quote["pdf_page"] = resolved_page
+                return None
             return f"quote belongs to text page {q['pdf_page']}, not {page}; use its localization text-page ID"
         return None
 
@@ -693,9 +789,8 @@ class Localizer:
             size += n
         if cur:
             batches.append(cur)
-        found: dict[str, list[dict]] = {sid: [] for sid in seg_ids}
-        dropped = []
-        for k, numbers in enumerate(batches, 1):
+
+        def run_batch(k: int, numbers: list[int]) -> tuple[int, list[int], dict | None, str | None]:
             def validate(ans):
                 bad = [psg for link in ans["links"] for psg in link["passages"] if self._verify_quote(psg["page"], psg["quote"])]
                 total = sum(len(link["passages"]) for link in ans["links"])
@@ -705,9 +800,27 @@ class Localizer:
             try:
                 ans = self._call(f"evidence_{k}", EVIDENCE_PROMPT, {"segments": segments, "pages": self._page_view(numbers, 12000)},
                                  evidence_schema(seg_ids, numbers), validate, source_ids=[])
+                return k, numbers, ans, None
             except Exception as exc:  # linking improves recall; a failed batch is recorded, not fatal
-                self.log(f"  evidence batch {k} failed: {exc}")
-                dropped.append({"batch": numbers, "error": str(exc)[:300]})
+                with self._lock:
+                    self.log(f"  evidence batch {k} failed: {exc}")
+                return k, numbers, None, str(exc)[:300]
+
+        workers = effective_concurrency(self.config, self.client)
+        batch_results: list[tuple[int, list[int], dict | None, str | None]] = []
+        if workers > 1 and len(batches) > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(batches))) as pool:
+                futures = [pool.submit(run_batch, k, numbers) for k, numbers in enumerate(batches, 1)]
+                batch_results = [f.result() for f in futures]
+            batch_results.sort(key=lambda item: item[0])
+        else:
+            batch_results = [run_batch(k, numbers) for k, numbers in enumerate(batches, 1)]
+
+        found: dict[str, list[dict]] = {sid: [] for sid in seg_ids}
+        dropped = []
+        for _, numbers, ans, err in batch_results:
+            if err is not None:
+                dropped.append({"batch": numbers, "error": err})
                 continue
             for link in ans["links"]:
                 for psg in link["passages"]:
@@ -727,6 +840,27 @@ class Localizer:
         out += [{"page": p["page"], "quote": p["quote"], "note": f"{p['kind']}: {p['note']}"} for p in self.links.get(sid, [])
                 if p["quote"][:60] not in seen]
         return out
+
+    def _evidence_bundle_quotes(self, sid: str, evidence: list[dict], max_pages: int = 6, min_linked_pages: int = 2) -> list[dict]:
+        """Order evidence pages so at least `min_linked_pages` distinct pages from `self.links` are included."""
+        approved = [q for q in self.seg_quotes.get(sid, []) if q.get("pdf_page")]
+        linked = [p for p in self.links.get(sid, []) if p.get("page")]
+        approved_pages = list(dict.fromkeys(q["pdf_page"] for q in approved))
+        priority_linked = [p for p in linked if p.get("kind") in ("station", "extent", "place")] + [
+            p for p in linked if p.get("kind") not in ("station", "extent", "place")
+        ]
+        linked_pages = list(dict.fromkeys(p["page"] for p in priority_linked))
+        must_linked = linked_pages[:min_linked_pages]
+        extra_linked = [p for p in must_linked if p not in approved_pages[:max(0, max_pages - len(must_linked))]]
+        approved_cap = max(0, max_pages - len(extra_linked))
+        selected_pages = list(dict.fromkeys(
+            approved_pages[:approved_cap] + must_linked + approved_pages[approved_cap:] + linked_pages
+        ))[:max_pages]
+        quote_by_page: dict[int, str] = {}
+        for item in evidence:
+            if item.get("page") and item["page"] not in quote_by_page:
+                quote_by_page[item["page"]] = item["quote"]
+        return [{"pdf_page": p, "quote": quote_by_page.get(p, "")} for p in selected_pages]
 
     def frame_call(self):
         from segment_mapping.geom import Evaluator
@@ -764,9 +898,9 @@ class Localizer:
             for f in ans.get("named_features", []):
                 if f["certainty"] != "not_found" and not f.get("candidate"):
                     errs.append(f"named feature {f['report_name']!r}: candidate required unless certainty is not_found")
-            values = [a["value"] for a in ans.get("chainage_anchors", [])]
-            if values != sorted(values):
-                errs.append("chainage anchors must be ordered by value")
+            anchors = ans.get("chainage_anchors") or []
+            if len(anchors) > 1:
+                anchors.sort(key=lambda a: a["value"])
             for a in ans.get("chainage_anchors", []):
                 pt = a["point"].strip()
                 if pt in self.cands and self.cands[pt]["kind"] == "streams":
@@ -886,8 +1020,9 @@ class Localizer:
 
         sid = seg["seg_id"]
         evidence = self._segment_evidence(sid)
-        bundle = evidence_bundle(self.run, self.facts, [{"pdf_page": q["page"], "quote": q["quote"]} for q in evidence],
-                                 seg["process"], max_pages=4)
+        bundle_quotes = self._evidence_bundle_quotes(sid, evidence, max_pages=6)
+        with self._eval_lock:
+            bundle = evidence_bundle(self.run, self.facts, bundle_quotes, seg["process"], max_pages=6)
         methods = self._methods()
         frame_view = {
             "main_stream": {"id": self.frame["main_stream"], "name": self.cands[self.frame["main_stream"]]["name"]},
@@ -896,22 +1031,25 @@ class Localizer:
             "named_features": self.frame["named_features"],
             "chainage": self._chainage_view(),
         }
+        usable_providers = self._usable_providers()
+        can_acquire = bool(usable_providers) and len(self.acquisition_results) < 4
+        # Static run-level keys first, volatile per-segment keys after, to maximize prefix/KV caching.
         payload = {
+            "frame": frame_view,
+            "candidates": [{"id": c["id"], "kind": c["kind"], "name": c["name"], "facts": c.get("description", "")[:220]}
+                           for c in self.facts["candidates"]],
+            "methods": methods,
+            "point_tokens": POINT_TOKEN_HELP,
+            "spatial_preflight": _compact_preflight(self.preflight),
+            "acquisition_providers": self._providers(usable_providers) if can_acquire else [],
             "segment": {"segment": sid, "event": seg.get("event", ""), "process": seg["process"], "generalized_category": seg["category"],
                         "interaction_type": seg["interact"], "sediment_transport_phase": seg["phase"],
                         "evidence": evidence},
             "evidence_pages": self._page_view([p["page"] for p in bundle["pages"]], 5000),
             "candidates_on_evidence_pages": bundle["candidates_on_pages"],
             "numeric_clues": [{"page": c["page"], "snippet": c["snippet"]} for c in bundle["numeric_clues"]],
-            "frame": frame_view,
-            "candidates": [{"id": c["id"], "kind": c["kind"], "name": c["name"], "facts": c.get("description", "")[:220]}
-                           for c in self.facts["candidates"]],
-            "methods": methods,
-            "point_tokens": POINT_TOKEN_HELP,
-            "spatial_preflight": self.preflight,
             "figure_candidates": [{k: f[k] for k in ("id", "segments", "source", "interpretation", "georeferencing_assessment")}
                                   for f in self.figure_candidates.values() if sid in f["segments"]],
-            "acquisition_providers": self._providers(),
             "network_available": self.allow_network and len(self.acquisition_results) < 4,
             "acquisition_results": self.acquisition_results,
             "correction": correction,
@@ -920,151 +1058,167 @@ class Localizer:
         visuals: list[dict] = []
 
         def validate(ans):
-            errs = []
-            adjusted = []  # rule-bound confidences the code lowers itself instead of asking the model for a repair
-            compiled.clear()
-            visuals.clear()
-            if ans["localization_status"] == "unresolved":
-                if ans["parts"]:
-                    raise ValueError("unresolved results must have no parts; explain the missing evidence in reason")
-                for field in ("location_confidence", "boundary_confidence"):
-                    if ans[field] != "unknown":
-                        adjusted.append(f"{field} set to unknown: an unresolved result has no location")
-                        ans[field] = "unknown"
-                _note_adjustments(ans, adjusted)
-                return
-            if not ans["parts"]:
-                raise ValueError("located results need at least one supported location or footprint")
-            if ans["location_confidence"] == "unknown":
-                raise ValueError("located requires a supported location; otherwise return unresolved")
-            letters = iter(string.ascii_lowercase)
-            # A report area is fitted automatically only when exactly one band part carries it (an area shared by
-            # several parts would otherwise be mapped once per part).
-            band_areas = Counter((p.get("parameter") or {}).get("report_area_ha") for p in ans["parts"]
-                                 if p.get("method") in ("reach_corridor", "valley_floor"))
-            for k, part in enumerate(ans["parts"]):
-                pid = f"{sid}{next(letters)}"
-                if any(str(value).strip().startswith("xy:") for value in part.get("args", {}).values()):
-                    errs.append(f"part {k + 1}: model-supplied coordinates are not verified inputs; select a candidate or request data")
-                    continue
-                misreads = elevation_misreads(part)
-                if misreads:
-                    errs.append(f"part {k + 1}: " + "; ".join(misreads))
-                    continue
-                auto_fit = band_areas[(part.get("parameter") or {}).get("report_area_ha")] == 1
-                try:
-                    cp = self.compiler.compile_part(sid, pid, part, adjust=True, auto_fit=auto_fit)
-                except TemplateError as exc:
-                    errs.append(f"part {k + 1} ({part.get('method')}): {exc}")
-                    continue
-                fitted_by_code = auto_fit and "fit_area_ha" in (cp["parameter"] or {}) and not (part.get("parameter") or {}).get("fit_report_area")
-                if fitted_by_code:
-                    try:
-                        evaluate_parameter(self.evaluator, cp["geometry"], cp["parameter"], label=pid)
-                    except Exception:
-                        # The reported area is out of reach for these limits: keep the model's own height instead.
-                        self.compiler.near_checks = []
-                        cp = self.compiler.compile_part(sid, pid, part, adjust=True)
-                checks, self.compiler.near_checks = list(self.compiler.near_checks), []
-                far = []
-                for stream, tok in checks:
-                    d = self.evaluator.geom(self.compiler.point(tok)).distance(self.evaluator.geom(stream))
-                    if d > 200:
-                        far.append(f"{tok} lies {d:.0f} m from {stream} (hm stations are on the main stream)")
-                if far:
-                    errs.append(f"part {k + 1}: " + "; ".join(far) + "; use mouth, source, confluence or candidate points on the tributary")
-                    continue
-                try:
-                    g, fit = evaluate_parameter(self.evaluator, cp["geometry"], cp["parameter"], label=pid)
-                    if fit and abs(fit["error_pct"]) > FIT_EXACT_PCT and cp["boundary_confidence"] in ("medium", "high"):
-                        # A loose fit to the report area is kept, but its boundary is not better than low.
-                        note = (f"boundary_confidence lowered to low: the closest fit ({fit['fitted_ha']:.2f} ha) differs "
-                                f"{fit['error_pct']:+.1f}% from the report area ({fit['target_ha']} ha)")
-                        cp["boundary_confidence"] = "low"
-                        reason = cp["reason_confidence"].rstrip().rstrip(".")
-                        cp["reason_confidence"] = (reason + ("; " if " Code adjustment:" in reason else " Code adjustment: ")
-                                                   + note + ".").strip()
-                    if g.is_empty:
-                        errs.append(f"part {k + 1}: the geometry is empty (check points/limits or choose another method)")
-                    elif g.geom_type not in ("Point", "MultiPoint", "LineString", "MultiLineString", "Polygon", "MultiPolygon") or not g.is_valid:
-                        errs.append(f"part {k + 1}: geometry must be a valid point, line or polygon")
-                    if cp["geometry_role"] == "event_extent" and g.geom_type not in ("Polygon", "MultiPolygon"):
-                        errs.append(f"part {k + 1}: a point or line is a location, not an affected-area boundary")
-                    if cp["method"] == "point_area" and cp["geometry_role"] != "search_area":
-                        errs.append(f"part {k + 1}: a point buffer must be a search_area")
-                    if cp["method"] == "catchment" and not catchment_wide(seg):
-                        # Reusing an official catchment does not locate a channel process, whatever role it is given.
-                        errs.append(f"part {k + 1}: the whole catchment cannot locate this process ({seg.get('category', '')}); "
-                                    "place it on the reach, tributary, fan or valley floor the evidence describes, or return unresolved")
-                except Exception as exc:
-                    msg = str(exc)[:300]
-                    if "outside the range reachable" in msg:
-                        msg += (f" -> even the closest fit is more than {FIT_ACCEPT_PCT:.0f}% from the report area: increase "
-                                "args.max_dist_m (corridor half-width), or check that the limits are the ones the report gives for this "
-                                "area; only if it cannot, set report_area_ha to null, give a height value with basis "
-                                "'assumption' (rule 5d: a low-confidence hypothesis), and compare with the report area in uncertainty")
-                    errs.append(f"part {k + 1}: geometry failed: {msg}")
-                for q in cp["quotes"]:
-                    e = self._verify_quote(q.get("pdf_page"), q["text"])
-                    if e:
-                        errs.append(f"part {k + 1}: {e}")
-                if not cp["quotes"] and cp["method"] != "report_outline":
-                    errs.append(f"part {k + 1}: give at least one exact quote")
-                cp["rep_page"] = ",".join(str(self.run.printed(int(q["pdf_page"]))) for q in cp["quotes"]
-                                           if q.get("pdf_page") and self.run.printed(int(q["pdf_page"])) is not None)
-                empty = [f for f in ("label", "reasoning", "uncertainty", "reason_is_hypo", "reason_confidence") if not str(part.get(f, "")).strip()]
-                if empty:
-                    errs.append(f"part {k + 1}: these fields must not be empty: {', '.join(empty)}")
-                if cp["is_hypo"] == 1 and not part.get("alternatives", "").strip():
-                    why = (" (its extent rests on an assumed parameter, so rule 5d makes it a hypothesis)" if cp["rule_5d"] else "")
-                    errs.append(f"part {k + 1}: alternatives are required for a hypothesis{why}: name other plausible places, "
-                                "extents or readings")
-                sources = {s["source_id"]: s for s in payload.get("image_sources", [])}
-                observations = part.get("visual_observations", [])
-                if observations and part["evidence_type"] != "mixed":
-                    part["evidence_type"] = cp["evidence_type"] = "mixed"  # visual observations with text are mixed evidence
-                for j, observation in enumerate(observations):
-                    source = sources.get(observation["source_id"])
-                    if source is None:
-                        errs.append(f"part {k + 1}: visual source {observation['source_id']} was not attached")
+            with self._eval_lock:
+                errs = []
+                adjusted = []  # rule-bound confidences the code lowers itself instead of asking the model for a repair
+                compiled.clear()
+                visuals.clear()
+                if str(ans["segment"]) != str(sid):
+                    raise ValueError(f"segment must be {sid!r}, got {ans['segment']!r}")
+                if ans["localization_status"] == "unresolved":
+                    if ans["parts"]:
+                        raise ValueError("unresolved results must have no parts; explain the missing evidence in reason")
+                    for field in ("location_confidence", "boundary_confidence"):
+                        if ans[field] != "unknown":
+                            adjusted.append(f"{field} set to unknown: an unresolved result has no location")
+                            ans[field] = "unknown"
+                    _note_adjustments(ans, adjusted)
+                    return
+                if not ans["parts"]:
+                    raise ValueError("located results need at least one supported location or footprint")
+                if ans["location_confidence"] == "unknown":
+                    raise ValueError("located requires a supported location; otherwise return unresolved")
+                letters = iter(string.ascii_lowercase)
+                # A report area is fitted automatically only when exactly one band part carries it (an area shared by
+                # several parts would otherwise be mapped once per part).
+                band_areas = Counter((p.get("parameter") or {}).get("report_area_ha") for p in ans["parts"]
+                                     if p.get("method") in ("reach_corridor", "valley_floor"))
+                for k, part in enumerate(ans["parts"]):
+                    pid = f"{sid}{next(letters)}"
+                    if any(str(value).strip().startswith("xy:") for value in part.get("args", {}).values()):
+                        errs.append(f"part {k + 1}: model-supplied coordinates are not verified inputs; select a candidate or request data")
                         continue
-                    figure = f"{pid}-{source['source_id']}-{j + 1}"
-                    cp.setdefault("figures", []).append(figure)
-                    visuals.append(dict(figure=figure, kind="report figure", pdf_page=source["page"],
-                        printed_page=source["printed_page"], evidence_type="mixed", observation=observation["observation"],
-                        date_relevance=observation["date_relevance"],
-                        method=(f"{source['filename']}, file page {source['file_page']}, "
-                                f"figure {source.get('figure_on_page', 1)}; {source['render']}; "
-                                f"{observation['identification_method']}. Visual interpretation; no georeferencing.")))
-                    cp["visual_identification_method"] = (cp.get("visual_identification_method", "") + " " + visuals[-1]["method"]).strip()
-                    cp["image_date_relevance"] = (cp.get("image_date_relevance", "") + " " + observation["date_relevance"]).strip()
-                compiled.append(cp)
-            if errs:
-                raise ValueError("; ".join(errs))
-            if all(p["geometry_role"] != "event_extent" for p in compiled) and ans["boundary_confidence"] != "unknown":
-                adjusted.append("boundary_confidence set to unknown: the result has only locations, context or search areas")
-                ans["boundary_confidence"] = "unknown"
-            rank = {"unknown": 0, "low": 1, "medium": 2, "high": 3}
-            for field in ("event_confidence", "location_confidence", "boundary_confidence"):
-                relevant = [p for p in compiled if field != "boundary_confidence" or p["geometry_role"] == "event_extent"]
-                if relevant:
-                    weakest = min((p[field] for p in relevant), key=rank.__getitem__)
-                    if rank[ans[field]] > rank[weakest]:
-                        adjusted.append(f"{field} lowered from {ans[field]} to {weakest}, the weakest supporting part")
-                        ans[field] = weakest
-            if ans["location_confidence"] == "unknown":
-                raise ValueError("located requires a supported location (every part has unknown location_confidence); "
-                                 "otherwise return unresolved")
-            # Keep the stored answer identical to what the code built, so review and corrections see one set of values.
-            for part, cp in zip(ans["parts"], compiled):
-                part.update({key: cp[key] for key in SYNCED_PART_FIELDS})
-            _note_adjustments(ans, adjusted)
+                    misreads = elevation_misreads(part)
+                    if misreads:
+                        errs.append(f"part {k + 1}: " + "; ".join(misreads))
+                        continue
+                    auto_fit = band_areas[(part.get("parameter") or {}).get("report_area_ha")] == 1
+                    try:
+                        cp = self.compiler.compile_part(sid, pid, part, adjust=True, auto_fit=auto_fit)
+                    except TemplateError as exc:
+                        errs.append(f"part {k + 1} ({part.get('method')}): {exc}")
+                        continue
+                    fitted_by_code = auto_fit and "fit_area_ha" in (cp["parameter"] or {}) and not (part.get("parameter") or {}).get("fit_report_area")
+                    if fitted_by_code:
+                        try:
+                            evaluate_parameter(self.evaluator, cp["geometry"], cp["parameter"], label=pid)
+                        except Exception:
+                            # The reported area is out of reach for these limits: keep the model's own height instead.
+                            self.compiler.near_checks = []
+                            cp = self.compiler.compile_part(sid, pid, part, adjust=True)
+                    checks, self.compiler.near_checks = list(self.compiler.near_checks), []
+                    far = []
+                    for stream, tok in checks:
+                        d = self.evaluator.geom(self.compiler.point(tok)).distance(self.evaluator.geom(stream))
+                        if d > 200:
+                            far.append(f"{tok} lies {d:.0f} m from {stream} (hm stations are on the main stream)")
+                    if far:
+                        errs.append(f"part {k + 1}: " + "; ".join(far) + "; use mouth, source, confluence or candidate points on the tributary")
+                        continue
+                    try:
+                        g, fit = evaluate_parameter(self.evaluator, cp["geometry"], cp["parameter"], label=pid)
+                        if fit and abs(fit["error_pct"]) > FIT_EXACT_PCT and cp["boundary_confidence"] in ("medium", "high"):
+                            # A loose fit to the report area is kept, but its boundary is not better than low.
+                            note = (f"boundary_confidence lowered to low: the closest fit ({fit['fitted_ha']:.2f} ha) differs "
+                                    f"{fit['error_pct']:+.1f}% from the report area ({fit['target_ha']} ha)")
+                            cp["boundary_confidence"] = "low"
+                            reason = cp["reason_confidence"].rstrip().rstrip(".")
+                            cp["reason_confidence"] = (reason + ("; " if " Code adjustment:" in reason else " Code adjustment: ")
+                                                       + note + ".").strip()
+                        if g.is_empty:
+                            errs.append(f"part {k + 1}: the geometry is empty (check points/limits or choose another method)")
+                        elif g.geom_type not in ("Point", "MultiPoint", "LineString", "MultiLineString", "Polygon", "MultiPolygon") or not g.is_valid:
+                            errs.append(f"part {k + 1}: geometry must be a valid point, line or polygon")
+                        if cp["geometry_role"] == "event_extent" and g.geom_type not in ("Polygon", "MultiPolygon"):
+                            errs.append(f"part {k + 1}: a point or line is a location, not an affected-area boundary")
+                        if cp["method"] == "point_area" and cp["geometry_role"] != "search_area":
+                            errs.append(f"part {k + 1}: a point buffer must be a search_area")
+                        if cp["method"] == "catchment" and not catchment_wide(seg):
+                            # Reusing an official catchment does not locate a channel process, whatever role it is given.
+                            errs.append(f"part {k + 1}: the whole catchment cannot locate this process ({seg.get('category', '')}); "
+                                        "place it on the reach, tributary, fan or valley floor the evidence describes, or return unresolved")
+                    except Exception as exc:
+                        msg = str(exc)[:300]
+                        if "outside the range reachable" in msg:
+                            msg += (f" -> even the closest fit is more than {FIT_ACCEPT_PCT:.0f}% from the report area: increase "
+                                    "args.max_dist_m (corridor half-width), or check that the limits are the ones the report gives for this "
+                                    "area; only if it cannot, set report_area_ha to null, give a height value with basis "
+                                    "'assumption' (rule 5d: a low-confidence hypothesis), and compare with the report area in uncertainty")
+                        errs.append(f"part {k + 1}: geometry failed: {msg}")
+                    raw_quotes = [rq for rq in part.get("quotes", []) if rq.get("text")]
+                    for q_idx, q in enumerate(cp["quotes"]):
+                        raw_q = raw_quotes[q_idx] if q_idx < len(raw_quotes) else None
+                        e = self._verify_quote(q.get("pdf_page"), q["text"], fix_quote=raw_q if raw_q is not None else q)
+                        if e:
+                            errs.append(f"part {k + 1}: {e}")
+                        elif raw_q is not None and raw_q.get("page") is not None:
+                            q["pdf_page"] = raw_q["page"]
+                    if not cp["quotes"] and cp["method"] != "report_outline":
+                        errs.append(f"part {k + 1}: give at least one exact quote")
+                    cp["rep_page"] = ",".join(str(self.run.printed(int(q["pdf_page"]))) for q in cp["quotes"]
+                                               if q.get("pdf_page") and self.run.printed(int(q["pdf_page"])) is not None)
+                    empty = [f for f in ("label", "reasoning", "uncertainty", "reason_is_hypo", "reason_confidence") if not str(part.get(f, "")).strip()]
+                    if empty:
+                        errs.append(f"part {k + 1}: these fields must not be empty: {', '.join(empty)}")
+                    if not str(part.get("alternatives", "")).strip():
+                        if cp["is_hypo"] == 1:
+                            why = (" (its extent rests on an assumed parameter, so rule 5d makes it a hypothesis)" if cp["rule_5d"] else "")
+                            errs.append(f"part {k + 1}: alternatives are required for a hypothesis{why}: name other plausible places, "
+                                        "extents or readings")
+                        else:
+                            errs.append(f"part {k + 1}: alternatives must not be empty (use 'none identified' if none)")
+                    sources = {s["source_id"]: s for s in payload.get("image_sources", [])}
+                    observations = part.get("visual_observations", [])
+                    if observations and part["evidence_type"] != "mixed":
+                        part["evidence_type"] = cp["evidence_type"] = "mixed"  # visual observations with text are mixed evidence
+                    for j, observation in enumerate(observations):
+                        source = sources.get(observation["source_id"])
+                        if source is None:
+                            errs.append(f"part {k + 1}: visual source {observation['source_id']} was not attached")
+                            continue
+                        figure = f"{pid}-{source['source_id']}-{j + 1}"
+                        cp.setdefault("figures", []).append(figure)
+                        visuals.append(dict(figure=figure, kind="report figure", pdf_page=source["page"],
+                            printed_page=source["printed_page"], evidence_type="mixed", observation=observation["observation"],
+                            date_relevance=observation["date_relevance"],
+                            method=(f"{source['filename']}, file page {source['file_page']}, "
+                                    f"figure {source.get('figure_on_page', 1)}; {source['render']}; "
+                                    f"{observation['identification_method']}. Visual interpretation; no georeferencing.")))
+                        cp["visual_identification_method"] = (cp.get("visual_identification_method", "") + " " + visuals[-1]["method"]).strip()
+                        cp["image_date_relevance"] = (cp.get("image_date_relevance", "") + " " + observation["date_relevance"]).strip()
+                    compiled.append(cp)
+                if errs:
+                    raise ValueError("; ".join(errs))
+                if all(p["geometry_role"] != "event_extent" for p in compiled) and ans["boundary_confidence"] != "unknown":
+                    adjusted.append("boundary_confidence set to unknown: the result has only locations, context or search areas")
+                    ans["boundary_confidence"] = "unknown"
+                rank = {"unknown": 0, "low": 1, "medium": 2, "high": 3}
+                for field in ("event_confidence", "location_confidence", "boundary_confidence"):
+                    relevant = [p for p in compiled if field != "boundary_confidence" or p["geometry_role"] == "event_extent"]
+                    if relevant:
+                        weakest = min((p[field] for p in relevant), key=rank.__getitem__)
+                        if rank[ans[field]] > rank[weakest]:
+                            adjusted.append(f"{field} lowered from {ans[field]} to {weakest}, the weakest supporting part")
+                            ans[field] = weakest
+                if ans["location_confidence"] == "unknown":
+                    raise ValueError("located requires a supported location (every part has unknown location_confidence); "
+                                     "otherwise return unresolved")
+                # Keep the stored answer identical to what the code built, so review and corrections see one set of values.
+                for part, cp in zip(ans["parts"], compiled):
+                    part.update({key: cp[key] for key in SYNCED_PART_FIELDS})
+                _note_adjustments(ans, adjusted)
 
         name = f"segment_{sid}" + ("_correction" if correction else "")
-        ans = self._call(name, SEGMENT_PROMPT, payload,
-                         segment_schema(sid, [*self.cands, *self.figure_candidates], list(methods), self.vision),
+        prompt = SEGMENT_PROMPT + (
+            "\n\n" + SEGMENT_CORRECTION_INSTRUCTION
+            if correction and (correction.get("review_issues") or correction.get("errors"))
+            else ""
+        )
+        ans = self._call(name, prompt, payload,
+                         segment_schema(sid, [*self.cands, *self.figure_candidates], list(methods), self.vision,
+                                        allow_data_requests=can_acquire),
                          validate, pages=[p["page"] for p in bundle["pages"]])
-        if ans["data_requests"] and len(self.acquisition_results) < 4:
+        if can_acquire and ans["data_requests"] and len(self.acquisition_results) < 4:
             if self._execute_data_requests(ans["data_requests"]):
                 # Candidate numbering may change: never reuse old IDs/compiled references after adding GIS inputs.
                 self.build_facts()
@@ -1073,20 +1227,21 @@ class Localizer:
                     "instruction": "Reassess using refreshed verified candidates. Return data_requests=[] unless another source is essential."})
             return self.segment_call(seg, {"acquisition_results": self.acquisition_results,
                 "instruction": "The requested source was unavailable. Explain the gap and choose a supported location or unresolved. Do not repeat failed requests."})
-        self.answers[sid] = ans
-        self.parts[sid] = [deepcopy(c) for c in compiled]
-        self.visuals[sid] = deepcopy(visuals)
-        for part in self.parts[sid]:
-            if part["method"] == "report_outline":
-                figure = self.figure_candidates[part["method_args"]["candidate"]]
-                source = figure["source"]
-                self.visuals[sid].append(dict(figure=figure["figure_id"], kind="reviewed report outline",
-                    pdf_page=source.get("pdf_page"), printed_page=source.get("printed_page"), evidence_type="map",
-                    observation=figure["interpretation"]["legend"], date_relevance=figure["interpretation"]["event_date"],
-                    method="Verified prepared figure: " + figure["candidate_path"]))
-        self.segment_images[sid] = [s["source_id"] for s in payload.get("image_sources", [])]
-        self.failures.pop(sid, None)
-        self._checkpoint()
+        with self._lock:
+            self.answers[sid] = ans
+            self.parts[sid] = [deepcopy(c) for c in compiled]
+            self.visuals[sid] = deepcopy(visuals)
+            for part in self.parts[sid]:
+                if part["method"] == "report_outline":
+                    figure = self.figure_candidates[part["method_args"]["candidate"]]
+                    source = figure["source"]
+                    self.visuals[sid].append(dict(figure=figure["figure_id"], kind="reviewed report outline",
+                        pdf_page=source.get("pdf_page"), printed_page=source.get("printed_page"), evidence_type="map",
+                        observation=figure["interpretation"]["legend"], date_relevance=figure["interpretation"]["event_date"],
+                        method="Verified prepared figure: " + figure["candidate_path"]))
+            self.segment_images[sid] = [s["source_id"] for s in payload.get("image_sources", [])]
+            self.failures.pop(sid, None)
+            self._checkpoint()
 
     # ================================================================== assembly, build, review
     def assemble(self) -> dict:
@@ -1154,9 +1309,7 @@ class Localizer:
 
     def build(self) -> dict:
         from segment_mapping.build import build
-        from segment_mapping.runctx import Run
 
-        self.run = Run(self.loc)
         r = build(self.run)
         write_json(self.loc / "llm" / "build_result.json", r)
         return r
@@ -1277,6 +1430,20 @@ class Localizer:
         """Review every segment, or with `only` just those segments, keeping the earlier reviews of the others."""
         import csv
 
+        def _validate_review(allowed_seg_ids: list[str]):
+            allowed = {str(s) for s in allowed_seg_ids}
+
+            def validate(ans: dict) -> None:
+                bad = []
+                for kind in ("issues", "source_notes"):
+                    for item in ans.get(kind) or []:
+                        if str(item.get("segment", "")) not in allowed:
+                            bad.append(f"{kind} segment {item.get('segment')!r} not in reviewed segments {sorted(allowed)}")
+                if bad:
+                    raise ValueError("; ".join(bad))
+
+            return validate
+
         csv.field_size_limit(50_000_000)
         with (self.run.out / "segments_evidence.csv").open(encoding="utf-8-sig", newline="") as f:
             ev = list(csv.DictReader(f))
@@ -1284,16 +1451,22 @@ class Localizer:
                                            "area_ha", "geom_basis", "quotations", "reasoning", "alternative_hypotheses")} for e in ev]
         seg_ids = [s["seg_id"] for s in self.run.segments]
         if self.run.config["mode"] == "vision":
+            to_review: list[tuple[str, dict]] = []
             for seg in self.run.segments:
                 sid = seg["seg_id"]
                 if only is not None and sid not in only and sid in self.segment_reviews:
                     continue
                 rows = [r for r in table if r["seg_id"] == sid]
-                payload = {"parts": rows, "frame": self.frame, "placement": self.answers.get(sid),
-                           "deterministic_checks": self._consistency_checks(sid, rows),
-                           "visuals": self.visuals.get(sid, []),
-                           "evidence": self._segment_evidence(sid),
-                           "evidence_pages": self._page_view(list(dict.fromkeys(q["page"] for q in self._segment_evidence(sid)))[:4], 5000)}
+                seg_ev = self._segment_evidence(sid)
+                payload = {
+                    "frame": self.frame,
+                    "parts": rows,
+                    "placement": self.answers.get(sid),
+                    "deterministic_checks": self._consistency_checks(sid, rows),
+                    "visuals": self.visuals.get(sid, []),
+                    "evidence": seg_ev,
+                    "evidence_pages": self._page_view(list(dict.fromkeys(q["page"] for q in seg_ev))[:4], 5000),
+                }
                 # Segments asked for again (after a correction) are always reviewed anew: a correction may return the
                 # same placement, and the saved review is then the one that asked for the correction.
                 saved = self._saved_review(sid, payload) if only is None or sid not in only else None
@@ -1301,9 +1474,29 @@ class Localizer:
                     # Same placement, checks and evidence as an earlier review (e.g. before an interruption): reuse it.
                     self.segment_reviews[sid] = split_source_notes(saved)
                     continue
-                self.segment_reviews[sid] = split_source_notes(self._call(f"review_{sid}", REVIEW_PROMPT, payload,
-                    review_schema([sid]), lambda a: None,
-                    source_ids=self._cited_images(sid)))
+                to_review.append((sid, payload))
+
+            def run_review(sid: str, payload: dict) -> tuple[str, dict]:
+                res = split_source_notes(self._call(
+                    f"review_{sid}", REVIEW_PROMPT, payload,
+                    review_schema([sid]), _validate_review([sid]),
+                    source_ids=self._cited_images(sid),
+                ))
+                return sid, res
+
+            workers = effective_concurrency(self.config, self.client)
+            if workers > 1 and len(to_review) > 1:
+                with ThreadPoolExecutor(max_workers=min(workers, len(to_review))) as pool:
+                    futures = [pool.submit(run_review, sid, payload) for sid, payload in to_review]
+                    for f in futures:
+                        sid, res = f.result()
+                        with self._lock:
+                            self.segment_reviews[sid] = res
+            else:
+                for sid, payload in to_review:
+                    _, res = run_review(sid, payload)
+                    self.segment_reviews[sid] = res
+
             reviews = [self.segment_reviews[s["seg_id"]] for s in self.run.segments if s["seg_id"] in self.segment_reviews]
             issues = [i for r in reviews for i in r["issues"]]
             result = {"status": "revision_required" if issues or any(r["status"] != "pass" for r in reviews) else "pass",
@@ -1311,25 +1504,48 @@ class Localizer:
                       "source_notes": [n for r in reviews for n in r.get("source_notes", [])]}
             write_json(self.loc / "llm" / "review.json", result)
             return result
-        return split_source_notes(self._call("review", REVIEW_PROMPT, {"parts": table, "frame": self.frame,
-            "segment_results": self.assemble()["segment_results"]}, review_schema(seg_ids), lambda a: None))
+        return split_source_notes(self._call("review", REVIEW_PROMPT, {
+            "frame": self.frame, "parts": table, "segment_results": self.assemble()["segment_results"],
+        }, review_schema(seg_ids), _validate_review(seg_ids)))
 
     # ================================================================== orchestration
     def _process_missing(self):
         failed = {}
+        workers = effective_concurrency(self.config, self.client)
         for _ in range(5):
             epoch = self.acquisition_epoch
-            for segment in self.run.segments:
-                sid = segment["seg_id"]
-                if sid not in self.required_segments or (sid in self.answers and sid not in self.failures):
-                    continue
-                try:
-                    self.segment_call(segment)
-                    failed.pop(sid, None)
-                except Exception as exc:
-                    failed[sid] = self.failures[sid] = str(exc)[:500]
-                    self._checkpoint()
-                    self.log(f"  segment {sid} failed: {exc}")
+            pending = [
+                segment for segment in self.run.segments
+                if segment["seg_id"] in self.required_segments
+                and (segment["seg_id"] not in self.answers or segment["seg_id"] in self.failures)
+            ]
+            if workers > 1 and len(pending) > 1 and not self._usable_providers():
+                def run_segment(segment: dict) -> None:
+                    sid = segment["seg_id"]
+                    try:
+                        self.segment_call(segment)
+                        with self._lock:
+                            failed.pop(sid, None)
+                    except Exception as exc:
+                        with self._lock:
+                            failed[sid] = self.failures[sid] = str(exc)[:500]
+                            self._checkpoint()
+                            self.log(f"  segment {sid} failed: {exc}")
+
+                with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as pool:
+                    futures = [pool.submit(run_segment, segment) for segment in pending]
+                    for f in futures:
+                        f.result()
+            else:
+                for segment in pending:
+                    sid = segment["seg_id"]
+                    try:
+                        self.segment_call(segment)
+                        failed.pop(sid, None)
+                    except Exception as exc:
+                        failed[sid] = self.failures[sid] = str(exc)[:500]
+                        self._checkpoint()
+                        self.log(f"  segment {sid} failed: {exc}")
             if epoch == self.acquisition_epoch:
                 break
         return failed
@@ -1360,6 +1576,7 @@ class Localizer:
             self.assemble()
             result = self.build()
             rounds = 0
+            workers = effective_concurrency(self.config, self.client)
             while (result["errors"] or failed) and rounds < self.config.max_correction_rounds:
                 rounds += 1
                 by_seg: dict[str, list[str]] = {}
@@ -1374,14 +1591,32 @@ class Localizer:
                     break
                 failed = {}
                 epoch = self.acquisition_epoch
-                for sid, errs in by_seg.items():
-                    seg = next(s for s in self.run.segments if s["seg_id"] == sid)
-                    try:
-                        self.segment_call(seg, {"previous_answer": self.answers.get(sid), "errors": errs})
-                    except Exception as exc:
-                        failed[sid] = str(exc)[:500]
-                        self.failures[sid] = failed[sid]
-                        self._checkpoint()
+                err_targets = [
+                    (sid, next(s for s in self.run.segments if s["seg_id"] == sid), errs)
+                    for sid, errs in by_seg.items()
+                ]
+                if workers > 1 and len(err_targets) > 1 and not self._usable_providers():
+                    def run_err_fix(sid: str, seg: dict, errs: list[str]) -> None:
+                        try:
+                            self.segment_call(seg, {"previous_answer": self.answers.get(sid), "errors": errs})
+                        except Exception as exc:
+                            with self._lock:
+                                failed[sid] = str(exc)[:500]
+                                self.failures[sid] = failed[sid]
+                                self._checkpoint()
+
+                    with ThreadPoolExecutor(max_workers=min(workers, len(err_targets))) as pool:
+                        futures = [pool.submit(run_err_fix, sid, seg, errs) for sid, seg, errs in err_targets]
+                        for f in futures:
+                            f.result()
+                else:
+                    for sid, seg, errs in err_targets:
+                        try:
+                            self.segment_call(seg, {"previous_answer": self.answers.get(sid), "errors": errs})
+                        except Exception as exc:
+                            failed[sid] = str(exc)[:500]
+                            self.failures[sid] = failed[sid]
+                            self._checkpoint()
                 if epoch != self.acquisition_epoch:
                     failed.update(self._process_missing())
                 self.assemble()
@@ -1400,18 +1635,41 @@ class Localizer:
                 epoch = self.acquisition_epoch
                 for i in review["issues"]:
                     by_seg.setdefault(str(i["segment"]), []).append(i)
-                corrected = []
-                for sid, issues in by_seg.items():
-                    seg = next((s for s in self.run.segments if s["seg_id"] == sid), None)
-                    if seg is None:
-                        continue
-                    try:
-                        self.segment_call(seg, {"previous_answer": self.answers.get(sid), "review_issues": issues})
-                        corrected.append(sid)
-                    except Exception as exc:
-                        self.failures[sid] = str(exc)[:500]
-                        self._checkpoint()
-                        self.log(f"  review correction for segment {sid} failed: {exc}")
+                review_targets = [
+                    (sid, seg, issues)
+                    for sid, issues in by_seg.items()
+                    for seg in (next((s for s in self.run.segments if s["seg_id"] == sid), None),)
+                    if seg is not None
+                ]
+                corrected: list[str] = []
+                if workers > 1 and len(review_targets) > 1 and not self._usable_providers():
+                    corrected_set: set[str] = set()
+
+                    def run_rev_fix(sid: str, seg: dict, issues: list[dict]) -> None:
+                        try:
+                            self.segment_call(seg, {"previous_answer": self.answers.get(sid), "review_issues": issues})
+                            with self._lock:
+                                corrected_set.add(sid)
+                        except Exception as exc:
+                            with self._lock:
+                                self.failures[sid] = str(exc)[:500]
+                                self._checkpoint()
+                                self.log(f"  review correction for segment {sid} failed: {exc}")
+
+                    with ThreadPoolExecutor(max_workers=min(workers, len(review_targets))) as pool:
+                        futures = [pool.submit(run_rev_fix, sid, seg, issues) for sid, seg, issues in review_targets]
+                        for f in futures:
+                            f.result()
+                    corrected = [sid for sid, _, _ in review_targets if sid in corrected_set]
+                else:
+                    for sid, seg, issues in review_targets:
+                        try:
+                            self.segment_call(seg, {"previous_answer": self.answers.get(sid), "review_issues": issues})
+                            corrected.append(sid)
+                        except Exception as exc:
+                            self.failures[sid] = str(exc)[:500]
+                            self._checkpoint()
+                            self.log(f"  review correction for segment {sid} failed: {exc}")
                 refreshed = epoch != self.acquisition_epoch  # new GIS data renumbers candidates: review everything
                 if refreshed:
                     self._process_missing()
@@ -1467,15 +1725,24 @@ def localize_run(artifact_dir, package, *, client=None, config: PipelineConfig =
                  max_output_tokens: int | None = LOCALIZATION_MAX_OUTPUT_TOKENS, vision: bool = True,
                  api_base_url: str | None = None, model: str | None = None, resume: bool = False,
                  allow_network: bool = False, figure_manifest: str | Path | None = None,
-                 provider: str | None = None, reasoning_effort: str | None = None) -> dict:
-    if client is None:
-        from dataclasses import replace
+                 provider: str | None = None, reasoning_effort: str | None = None,
+                 task_reasoning_efforts: dict[str, str] | tuple[tuple[str, str], ...] | None = None,
+                 repair_reasoning_effort: str | None = None) -> dict:
+    from dataclasses import replace
 
+    if client is None:
         from ..llm import ChatClient
 
         llm = config.llm.with_provider(provider, model)
         if reasoning_effort:
             llm = replace(llm, reasoning_effort=reasoning_effort)
+        if task_reasoning_efforts is not None:
+            llm = replace(llm, task_reasoning_efforts=task_reasoning_efforts)
+        effective_repair = repair_reasoning_effort if repair_reasoning_effort is not None else llm.repair_reasoning_effort
+        if effective_repair is None and llm.reasoning_effort in ("medium", "high", "xhigh", "max"):
+            effective_repair = "low"
+        if effective_repair != llm.repair_reasoning_effort:
+            llm = replace(llm, repair_reasoning_effort=effective_repair)
         llm = replace(llm, max_output_tokens=max_output_tokens or llm.max_output_tokens,
                       max_request_chars=max(llm.max_request_chars, 12_000_000) if vision else llm.max_request_chars)
         if vision:
@@ -1486,5 +1753,12 @@ def localize_run(artifact_dir, package, *, client=None, config: PipelineConfig =
             llm = replace(llm, api_base_url=api_base_url)
         config = replace(config, llm=llm)
         client = ChatClient.from_config(config.llm)
+    elif task_reasoning_efforts is not None or repair_reasoning_effort is not None:
+        llm = config.llm
+        if task_reasoning_efforts is not None:
+            llm = replace(llm, task_reasoning_efforts=task_reasoning_efforts)
+        if repair_reasoning_effort is not None:
+            llm = replace(llm, repair_reasoning_effort=repair_reasoning_effort)
+        config = replace(config, llm=llm)
     return Localizer(artifact_dir, package, client, config, segments_table, log, vision=vision,
         resume=resume, allow_network=allow_network, figure_manifest=figure_manifest).run_all(only, review, browser_check)

@@ -11,7 +11,7 @@ from http.client import IncompleteRead
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Barrier, Event, Thread
 from time import perf_counter
 from unittest import TestCase
 from unittest.mock import patch
@@ -23,7 +23,7 @@ from multi_hazard_pipeline import human_review, llm, pipeline
 from multi_hazard_pipeline.agents.classification_agent import classification_agent
 from multi_hazard_pipeline.agents.review_agent import CHECK_NAMES
 from multi_hazard_pipeline.agents.segment_agent import segment_agent
-from multi_hazard_pipeline.config import DEFAULT_CONFIG
+from multi_hazard_pipeline.config import DEFAULT_CONFIG, LLMConfig, PipelineConfig, SHARED_PAYLOAD_KEYS, effective_concurrency
 from multi_hazard_pipeline.core import DOUBLE_QUOTE_MARKS, model_text, read_json, restore_source_quote
 from multi_hazard_pipeline.errors import PipelineError
 from multi_hazard_pipeline.payloads import compact_json, model_payload
@@ -240,7 +240,7 @@ def check_preparation_connection_resets(root):
         model = client(root, f"preparation-{name}")
         with (patch.object(request, "urlopen", side_effect=[*failures, Response(response)]) as endpoint,
               patch.object(llm, "sleep") as sleep):
-            assert _ask(model, {"pages": [[1, "Report"]]}, ["Report"], set(), allow_empty=False) == answer
+            assert _ask(model, {"pages": [{"page": 1, "text": "Report"}]}, ["Report"], set(), allow_empty=False) == answer
         assert endpoint.call_count == 4
         assert [call.args[0] for call in sleep.call_args_list] == [5, 10, 20]
         assert len({call.args[0].data for call in endpoint.call_args_list}) == 1
@@ -253,7 +253,7 @@ def check_preparation_connection_resets(root):
         with (patch.object(request, "urlopen", side_effect=failures) as endpoint,
               patch.object(llm, "sleep") as sleep):
             with TestCase().assertRaisesRegex(PipelineError, f"failed after {expected} attempt"):
-                _ask(model, {"pages": [[1, "Report"]]}, ["Report"], set(), allow_empty=False)
+                _ask(model, {"pages": [{"page": 1, "text": "Report"}]}, ["Report"], set(), allow_empty=False)
         assert endpoint.call_count == expected
         assert sleep.call_count == (expected - 1 if name == "persistent" else 0)
         if name == "persistent":
@@ -617,6 +617,435 @@ def check_human_timing_and_failed_save(root):
     assert failed["status"] == "failed"
     failed_dir = Path(failed["artifact_dir"])
     assert not (failed_dir / "segments.json").exists() and not (failed_dir / "candidate_report.json").exists()
+
+
+def _sse_lines(events):
+    out = []
+    for item in events:
+        if isinstance(item, tuple):
+            event_name, payload = item
+            out.append(f"event: {event_name}\n".encode("utf-8"))
+            out.append(f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
+        elif item == "[DONE]":
+            out.append(b"data: [DONE]\n\n")
+        else:
+            out.append(f"data: {json.dumps(item, ensure_ascii=False)}\n\n".encode("utf-8"))
+    return out
+
+
+class SSEResponse:
+    def __init__(self, lines, *, headers=None, on_line=None):
+        raw = b"".join(lines).splitlines(keepends=True)
+        self._lines = iter(raw)
+        self.headers = {"Content-Type": "text/event-stream; charset=utf-8"} if headers is None else headers
+        self.closed = False
+        self.lines_read = 0
+        self._on_line = on_line
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def readline(self):
+        if self.closed:
+            return b""
+        line = next(self._lines, b"")
+        if line:
+            self.lines_read += 1
+            if self._on_line is not None:
+                self._on_line(self.lines_read, line)
+        return line
+
+    def read(self):
+        return b"".join(self._lines)
+
+    def close(self):
+        self.closed = True
+
+
+def test_offline_llm_checks():
+    main()
+
+
+def test_shared_prefix_key_ordering_and_responses_images():
+    chat_client = llm.ChatClient("offline", replace(DEFAULT_CONFIG.llm, api_base_url="https://offline.invalid/v1"))
+    shared = {"controlled_labels": {"a": ["x"]}, "methods": ["m1"], "candidates": [{"id": "S1"}]}
+    body1 = json.loads(chat_client._request_body(
+        system_prompt="Place segment",
+        user_payload={"segment": 1, "pages": [{"page": 1}], **shared},
+        response_schema=None,
+    ))
+    body2 = json.loads(chat_client._request_body(
+        system_prompt="Place segment",
+        user_payload={"segment": 2, "controlled_labels": shared["controlled_labels"],
+                      "candidates": shared["candidates"], "methods": shared["methods"], "pages": [{"page": 2}]},
+        response_schema=None,
+    ))
+    c1, c2 = body1["messages"][1]["content"], body2["messages"][1]["content"]
+    assert list(json.loads(c1).keys()) == ["candidates", "methods", "controlled_labels", "segment", "pages"]
+    assert list(json.loads(c2).keys()) == ["candidates", "methods", "controlled_labels", "segment", "pages"]
+    # Identical prefix through all shared keys maximizes vLLM KV-cache reuse.
+    shared_prefix = compact_json({"candidates": [{"id": "S1"}], "methods": ["m1"], "controlled_labels": {"a": ["x"]}})[:-1] + ","
+    assert c1.startswith(shared_prefix) and c2.startswith(shared_prefix)
+
+    # /responses with images splits shared context before images and call-specific payload after images.
+    resp_client = llm.ChatClient(
+        "offline",
+        replace(DEFAULT_CONFIG.llm, api_base_url="https://offline.invalid/v1", text_endpoint="/responses"),
+    )
+    img = "data:image/png;base64,AAAA"
+    with_shared = json.loads(resp_client._request_body(
+        system_prompt="Place segment",
+        user_payload={"segment": 1, **shared},
+        response_schema=None,
+        images=[img],
+    ))
+    parts = with_shared["input"][1]["content"]
+    assert len(parts) == 3
+    assert parts[0]["type"] == "input_text" and parts[0]["text"].startswith("Shared context")
+    assert '"candidates":' in parts[0]["text"] and '"segment":' not in parts[0]["text"]
+    assert parts[1] == {"type": "input_image", "image_url": img, "detail": "auto"}
+    assert parts[2]["type"] == "input_text" and parts[2]["text"].startswith("This call: ")
+    assert json.loads(parts[2]["text"].removeprefix("This call: ")) == {"segment": 1}
+
+    # Payloads without shared keys (e.g. vision.py) keep the single input_text + input_image layout.
+    no_shared = json.loads(resp_client._request_body(
+        system_prompt="Describe",
+        user_payload={"question": "What?", "sources": []},
+        response_schema=None,
+        images=[img],
+    ))
+    assert [p["type"] for p in no_shared["input"][1]["content"]] == ["input_text", "input_image"]
+
+
+def test_openai_streaming_chat_completions_responses_and_json_fallback(tmp_path):
+    # /chat/completions SSE stream with reasoning, split content, finish_reason and final usage chunk.
+    model = client(tmp_path, "stream-chat")
+    stream = SSEResponse(_sse_lines([
+        {"id": "cmpl_1", "model": model.config.model,
+         "choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": "step 1 "}, "finish_reason": None}]},
+        {"id": "cmpl_1", "model": model.config.model,
+         "choices": [{"index": 0, "delta": {"content": '{"ok":'}, "finish_reason": None}]},
+        {"id": "cmpl_1", "model": model.config.model,
+         "choices": [{"index": 0, "delta": {"content": "true}"}, "finish_reason": "stop"}]},
+        {"id": "cmpl_1", "model": model.config.model, "choices": [], "usage": USAGE},
+        "[DONE]",
+    ]))
+    with patch.object(request, "urlopen", return_value=stream) as endpoint:
+        assert model.complete_json(**TASK, validate=validate) == {"ok": True}
+    sent = json.loads(endpoint.call_args.args[0].data)
+    assert sent["stream"] is True and sent["stream_options"] == {"include_usage": True}
+    assert timings(model)[0]["usage"] == USAGE
+
+    # Strict router rejecting stream_options falls back automatically without failing the call.
+    strict_model = client(tmp_path, "stream-no-opts")
+    fallback_stream = SSEResponse(_sse_lines([
+        {"id": "cmpl_2", "choices": [{"index": 0, "delta": {"content": '{"ok":true}'}, "finish_reason": "stop"}]},
+        "[DONE]",
+    ]))
+    with patch.object(
+        request, "urlopen",
+        side_effect=[http_failure(400, detail={"error": {"message": "Extra inputs are not permitted: stream_options"}}),
+                     fallback_stream],
+    ) as endpoint:
+        assert strict_model.complete_json(**TASK, validate=validate) == {"ok": True}
+    assert endpoint.call_count == 2
+    assert "stream_options" in json.loads(endpoint.call_args_list[0].args[0].data)
+    assert "stream_options" not in json.loads(endpoint.call_args_list[1].args[0].data)
+
+    # /responses SSE stream with reasoning delta, output_text deltas, and response.completed.
+    resp_model = client(tmp_path, "stream-responses", text_endpoint="/responses")
+    resp_usage = {"input_tokens": 20, "output_tokens": 5, "total_tokens": 25}
+    resp_stream = SSEResponse(_sse_lines([
+        ("response.created", {"type": "response.created", "response": {"id": "resp_1", "model": resp_model.config.model, "status": "in_progress"}}),
+        ("response.reasoning_text.delta", {"type": "response.reasoning_text.delta", "delta": "checking..."}),
+        ("response.output_text.delta", {"type": "response.output_text.delta", "delta": '{"ok":'}),
+        ("response.output_text.delta", {"type": "response.output_text.delta", "delta": "true}"}),
+        ("response.completed", {"type": "response.completed", "response": {
+            "id": "resp_1", "model": resp_model.config.model, "status": "completed",
+            "output": [{"type": "message", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": '{"ok":true}'}]}],
+            "usage": resp_usage,
+        }}),
+    ]))
+    with patch.object(request, "urlopen", return_value=resp_stream) as endpoint:
+        assert resp_model.complete_json(**TASK, validate=validate) == {"ok": True}
+    sent_resp = json.loads(endpoint.call_args.args[0].data)
+    assert sent_resp["stream"] is True and "stream_options" not in sent_resp
+    assert timings(resp_model)[0]["usage"] == resp_usage
+
+    # Seamless JSON fallback when server responds with application/json despite stream=True, and stream=False omits key.
+    json_resp = SSEResponse([compact_json(completion('{"ok":true}')).encode("utf-8")],
+                            headers={"Content-Type": "application/json"})
+    with patch.object(request, "urlopen", return_value=json_resp):
+        assert model.complete_json(**TASK, validate=validate) == {"ok": True}
+    no_stream = client(tmp_path, "no-stream", stream=False)
+    assert "stream" not in json.loads(no_stream._request_body(**TASK))
+
+
+def test_streaming_early_abort_whitespace_loop_runaway_reasoning_and_deadline(tmp_path):
+    # 1. Whitespace loop aborts stream early, closes response, writes failed_responses.jsonl, and repairs cleanly.
+    ws_events = [
+        {"choices": [{"index": 0, "delta": {"content": '{"ok":'}, "finish_reason": None}]},
+        *[{"choices": [{"index": 0, "delta": {"content": " " * 25}, "finish_reason": None}]} for _ in range(12)],
+        {"choices": [{"index": 0, "delta": {"content": "true}"}, "finish_reason": "stop"}]},
+        "[DONE]",
+    ]
+    ws_stream = SSEResponse(_sse_lines(ws_events))
+    good_stream = SSEResponse(_sse_lines([
+        {"choices": [{"index": 0, "delta": {"content": '{"ok":true}'}, "finish_reason": "stop"}]},
+        "[DONE]",
+    ]))
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    ws_client = client(ws_dir, "timings")
+    with patch.object(request, "urlopen", side_effect=[ws_stream, good_stream]):
+        assert ws_client.complete_json(**TASK, validate=validate) == {"ok": True}
+    assert ws_stream.closed
+    assert ws_stream.lines_read < len(ws_events) * 2  # aborted before draining trailing events
+    assert [row["outcome"] for row in timings(ws_client)] == ["parsing_error", "pass"]
+    assert "whitespace loop" in timings(ws_client)[0]["error"]
+    assert "incomplete" in timings(ws_client)[0]["error"]
+    failed_records = [json.loads(line) for line in (ws_dir / "failed_responses.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(failed_records) == 1 and "whitespace loop" in failed_records[0]["error"]
+    assert failed_records[0]["content_head"].startswith('{"ok":')
+
+    # 2. Runaway reasoning aborts stream early when max_output_tokens is set and 0 answer chars emitted.
+    runaway_events = [
+        *[{"choices": [{"index": 0, "delta": {"reasoning_content": f"think-{i:04d} " + "r" * 990}, "finish_reason": None}]}
+          for i in range(40)],
+        {"choices": [{"index": 0, "delta": {"content": '{"ok":true}'}, "finish_reason": "stop"}]},
+        "[DONE]",
+    ]
+    runaway_stream = SSEResponse(_sse_lines(runaway_events))
+    runaway_dir = tmp_path / "runaway"
+    runaway_dir.mkdir()
+    runaway_client = client(runaway_dir, "timings", max_output_tokens=10000, retries=1)
+    with patch.object(request, "urlopen", return_value=runaway_stream):
+        with TestCase().assertRaisesRegex(PipelineError, "runaway reasoning.*incomplete"):
+            runaway_client.complete_json(**TASK, validate=validate)
+    assert runaway_stream.closed
+    assert runaway_stream.lines_read < 65  # aborted around 25k chars (~26 chunks), well before 40 chunks
+    failed_records = [json.loads(line) for line in (runaway_dir / "failed_responses.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(failed_records) == 1
+    assert failed_records[0]["content_chars"] == 0
+    assert failed_records[0]["reasoning_chars"] > 25000
+    assert len(failed_records[0]["reasoning_head"]) == llm.FAILED_RESPONSE_EDGE_CHARS
+    assert len(failed_records[0]["reasoning_tail"]) == llm.FAILED_RESPONSE_EDGE_CHARS
+
+    # 3. Deadline expiration during SSE stream closes response immediately and raises retryable _RequestError.
+    clock = [0.0]
+
+    def tick(_count, _line):
+        clock[0] += 10.0
+
+    slow_stream = SSEResponse(_sse_lines([
+        {"choices": [{"index": 0, "delta": {"content": '{"ok":'}, "finish_reason": None}]},
+        {"choices": [{"index": 0, "delta": {"content": "true}"}, "finish_reason": "stop"}]},
+        "[DONE]",
+    ]), on_line=tick)
+    with patch.object(llm, "perf_counter", side_effect=lambda: clock[0]):
+        with TestCase().assertRaisesRegex(llm._RequestError, "exceeded time limit") as exc_info:
+            llm._read_openai_stream(slow_stream, is_responses=False, max_output_tokens=None, deadline=15.0)
+    assert exc_info.exception.retryable is True and slow_stream.closed
+
+    # 4. _post_with_timeout closes active closeable stream when wall timeout expires.
+    block_ev, close_ev = Event(), Event()
+
+    class BlockingStream:
+        headers = {"Content-Type": "text/event-stream"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+        def readline(self):
+            block_ev.wait(5)
+            return b""
+
+        def close(self):
+            close_ev.set()
+            block_ev.set()
+
+    timeout_client = client(tmp_path, "stream-wall-timeout", retries=1)
+    with patch.object(request, "urlopen", return_value=BlockingStream()):
+        with TestCase().assertRaisesRegex(PipelineError, "time"):
+            timeout_client.complete_json(**TASK, validate=validate, timeout_seconds=0.05, total_timeout_seconds=0.05)
+    assert close_ev.wait(1)
+
+
+def test_failed_responses_jsonl_written_for_parsing_and_incomplete(tmp_path):
+    long_content = "HEAD_CONTENT_" + ("c" * 5000) + "_TAIL_CONTENT"
+    long_reasoning = "HEAD_REASON_" + ("r" * 5000) + "_TAIL_REASON"
+    truncated = {
+        "choices": [{
+            "finish_reason": "length",
+            "message": {"role": "assistant", "content": long_content, "reasoning_content": long_reasoning},
+        }],
+        "usage": USAGE,
+    }
+    model = client(tmp_path, "timings")
+    with patch.object(request, "urlopen", side_effect=[Response(truncated), Response(completion('{"ok":true}'))]):
+        assert model.complete_json(**TASK, validate=validate) == {"ok": True}
+    records = [json.loads(line) for line in (tmp_path / "failed_responses.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1
+    rec = records[0]
+    assert rec["outcome"] == "parsing_error" and rec["task"] == "offline_answer" and rec["attempt"] == 1
+    assert rec["content_chars"] == len(long_content)
+    assert rec["content_head"].startswith("HEAD_CONTENT_") and len(rec["content_head"]) == llm.FAILED_RESPONSE_EDGE_CHARS
+    assert rec["content_tail"].endswith("_TAIL_CONTENT") and len(rec["content_tail"]) == llm.FAILED_RESPONSE_EDGE_CHARS
+    assert rec["reasoning_chars"] == len(long_reasoning)
+    assert rec["reasoning_head"].startswith("HEAD_REASON_") and len(rec["reasoning_head"]) == llm.FAILED_RESPONSE_EDGE_CHARS
+    assert rec["reasoning_tail"].endswith("_TAIL_REASON") and len(rec["reasoning_tail"]) == llm.FAILED_RESPONSE_EDGE_CHARS
+
+    # Incomplete /responses SSE stream also writes to failed_responses.jsonl.
+    resp_dir = tmp_path / "resp_incomplete"
+    resp_dir.mkdir()
+    resp_model = client(resp_dir, "timings", text_endpoint="/responses")
+    inc_stream = SSEResponse(_sse_lines([
+        ("response.reasoning_summary_text.delta", {"type": "response.reasoning_summary_text.delta", "delta": "partial reasoning"}),
+        ("response.output_text.delta", {"type": "response.output_text.delta", "delta": '{"ok":'}),
+        ("response.incomplete", {"type": "response.incomplete", "response": {"id": "r1", "status": "incomplete", "output": []}}),
+    ]))
+    ok_stream = SSEResponse(_sse_lines([
+        ("response.completed", {"type": "response.completed", "response": {
+            "id": "r2", "status": "completed",
+            "output": [{"type": "message", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": '{"ok":true}'}]}],
+        }}),
+    ]))
+    with patch.object(request, "urlopen", side_effect=[inc_stream, ok_stream]):
+        assert resp_model.complete_json(**TASK, validate=validate) == {"ok": True}
+    resp_failed = [json.loads(line) for line in (resp_dir / "failed_responses.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(resp_failed) == 1
+    assert resp_failed[0]["content_head"] == '{"ok":'
+    assert resp_failed[0]["reasoning_head"] == "partial reasoning"
+
+    # Ordinary validation_error (valid JSON, wrong value) does not clutter failed_responses.jsonl.
+    val_dir = tmp_path / "val_only"
+    val_dir.mkdir()
+    val_model = client(val_dir, "timings")
+    with patch.object(request, "urlopen", side_effect=[Response(completion('{"ok":false}')), Response(completion('{"ok":true}'))]):
+        assert val_model.complete_json(**TASK, validate=validate) == {"ok": True}
+    assert not (val_dir / "failed_responses.jsonl").exists()
+
+
+def test_task_and_repair_reasoning_efforts_and_concurrency_config(tmp_path):
+    cfg = LLMConfig(
+        provider="self_hosted",
+        api_base_url="https://offline.invalid/v1",
+        reasoning_effort="medium",
+        task_reasoning_efforts=[["localization_review", "low"], ["localization_frame", "high"]],
+        repair_reasoning_effort="low",
+    )
+    assert cfg.task_reasoning_efforts == (("localization_review", "low"), ("localization_frame", "high"))
+    assert hash(cfg) is not None  # frozen & hashable after normalizing list-of-lists
+    assert cfg.effort_for("localization_review") == "low"
+    assert cfg.effort_for("localization_frame") == "high"
+    assert cfg.effort_for("segment_placement") == "medium"
+    assert cfg.effort_for("localization_frame", is_repair=True) == "low"
+    assert cfg.effort_for("localization_review", is_repair=True, override="xhigh") == "xhigh"
+
+    # Profile effort cap still applies (GPT caps "max" to "xhigh").
+    gpt_cfg = LLMConfig(provider="gpt", reasoning_effort="medium", task_reasoning_efforts=(("segment_placement", "max"),))
+    assert gpt_cfg.effort_for("segment_placement") == "xhigh"
+
+    # End-to-end: attempt 1 uses task effort ("high"), attempt 2 repair uses repair_reasoning_effort ("low").
+    task_schema = {**TASK["response_schema"], "name": "localization_frame"}
+    model = llm.ChatClient("offline", cfg, tmp_path / "efforts.jsonl")
+    with patch.object(request, "urlopen", side_effect=[Response(completion('{"ok":false}')), Response(completion('{"ok":true}'))]) as endpoint:
+        assert model.complete_json(system_prompt=TASK["system_prompt"], user_payload=TASK["user_payload"],
+                                   response_schema=task_schema, validate=validate) == {"ok": True}
+    bodies = [json.loads(call.args[0].data) for call in endpoint.call_args_list]
+    assert [b["reasoning_effort"] for b in bodies] == ["high", "low"]
+    assert [row["reasoning_effort"] for row in timings(model)] == ["high", "low"]
+
+    # Explicit per-call override takes precedence over both task and repair efforts.
+    model2 = llm.ChatClient("offline", cfg, tmp_path / "override.jsonl")
+    with patch.object(request, "urlopen", side_effect=[Response(completion('{"ok":false}')), Response(completion('{"ok":true}'))]) as endpoint:
+        assert model2.complete_json(system_prompt=TASK["system_prompt"], user_payload=TASK["user_payload"],
+                                    response_schema=task_schema, validate=validate, reasoning_effort="xhigh") == {"ok": True}
+    bodies2 = [json.loads(call.args[0].data) for call in endpoint.call_args_list]
+    assert [b["reasoning_effort"] for b in bodies2] == ["xhigh", "xhigh"]
+    assert [row["reasoning_effort"] for row in timings(model2)] == ["xhigh", "xhigh"]
+
+    # PipelineConfig.max_concurrency validation and effective_concurrency rules.
+    assert DEFAULT_CONFIG.max_concurrency == 3
+    for bad in (0, -1, True):
+        with TestCase().assertRaisesRegex(ValueError, "max_concurrency"):
+            PipelineConfig(max_concurrency=bad)
+    p_cfg = PipelineConfig(max_concurrency=4)
+    assert effective_concurrency(p_cfg, model) == 4
+    assert effective_concurrency(PipelineConfig(max_concurrency=1), model) == 1
+    assert effective_concurrency(p_cfg, SmokeClient()) == 1
+    cli_client = llm.ChatClient("", LLMConfig(provider="claude_code"))
+    assert effective_concurrency(p_cfg, cli_client) == 1
+
+    class SubClient(llm.ChatClient):
+        def _post(self, **kwargs):
+            return super()._post(**kwargs)
+
+    assert effective_concurrency(p_cfg, SubClient("offline", cfg)) == 1
+
+
+def test_concurrent_complete_json_thread_safety(tmp_path):
+    workers = 6
+    barrier = Barrier(workers)
+    shared_client = client(tmp_path, "concurrent")
+    seen_attempts: dict[int, list[tuple[int | None, int | None]]] = {}
+    errors: list[Exception] = []
+
+    def fake_urlopen(req, *, timeout):
+        body = json.loads(req.data)
+        payload = json.loads(body["messages"][1]["content"])
+        worker_id = payload["worker"]
+        is_repair = len(body["messages"]) > 2
+        if worker_id % 2 == 0 and not is_repair:
+            return Response(completion(json.dumps({"worker": worker_id, "ok": False})))
+        return Response(completion(json.dumps({"worker": worker_id, "ok": True})))
+
+    def run_worker(worker_id: int):
+        try:
+            records: list[tuple[int | None, int | None]] = []
+
+            def check(ans):
+                records.append((shared_client.attempt, shared_client.max_attempts))
+                if len(records) == 1:
+                    barrier.wait(timeout=5)
+                assert shared_client.attempt == len(records)
+                assert shared_client.max_attempts == shared_client.config.retries
+                if not ans["ok"]:
+                    raise ValueError(f"worker {worker_id} retry")
+
+            result = shared_client.complete_json(
+                system_prompt="Return worker result",
+                user_payload={"worker": worker_id},
+                response_schema=TASK["response_schema"],
+                validate=check,
+            )
+            assert result == {"worker": worker_id, "ok": True}
+            seen_attempts[worker_id] = records
+        except Exception as exc:
+            errors.append(exc)
+
+    with patch.object(request, "urlopen", side_effect=fake_urlopen):
+        threads = [Thread(target=run_worker, args=(i,)) for i in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+    assert not errors
+    for worker_id in range(workers):
+        expected = [(1, 3), (2, 3)] if worker_id % 2 == 0 else [(1, 3)]
+        assert seen_attempts[worker_id] == expected
+    rows = timings(shared_client)
+    assert len(rows) == 9  # 3 workers * 2 attempts + 3 workers * 1 attempt
+    assert sum(1 for r in rows if r["outcome"] == "pass") == workers
+    assert sum(1 for r in rows if r["outcome"] == "validation_error") == workers // 2
 
 
 def main():

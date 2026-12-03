@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from typing import Any
 
-from ..config import PipelineConfig
+from ..config import PipelineConfig, effective_concurrency
 from ..core import normalize_text
 from ..errors import PipelineError
 from ..language import language_prompt_context
@@ -356,9 +357,11 @@ def collect_segments_from_chunks(
     language_context: dict[str, Any] | None = None,
     correction: dict[str, Any] | None = None,
     revise_chain: bool = False,
+    config: PipelineConfig | None = None,
 ) -> int:
-    batch_index = starting_batch_index
-    for batch in batch_chunks(chunks, max_chars):
+    batches = batch_chunks(chunks, max_chars)
+
+    def _run_batch(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
         projected, references = source_payload(batch, language_context, permanent_ids=bool(correction))
         validated_segments: list[dict[str, Any]] = []
 
@@ -394,6 +397,23 @@ def collect_segments_from_chunks(
             validate=validate,
             response_schema=segment_response_schema(),
         )
+        return validated_segments
+
+    workers = min(len(batches), effective_concurrency(config, client)) if config is not None and len(batches) > 1 else 1
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(_run_batch, batch) for batch in batches]
+            try:
+                batch_results = [future.result() for future in futures]
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
+    else:
+        batch_results = [_run_batch(batch) for batch in batches]
+
+    batch_index = starting_batch_index
+    for validated_segments in batch_results:
         reindexed = _reindex_chain(validated_segments, len(segments) + 1)
         segments.extend(reindexed)
         batch_index += 1
@@ -422,7 +442,7 @@ def segment_agent(
                 client, doc_id=source["doc_id"], chunks=chunks, segments=revised,
                 max_chars=max(config.batch_max_chars, sum(sum(len(text) for text in text_payload(chunk).values()) for chunk in chunks)),
                 correction_instruction=correction_instruction, correction=correction, revise_chain=True,
-                language_context=language_prompt_context(source),
+                language_context=language_prompt_context(source), config=config,
             )
         except PipelineError as exc:
             if "exceeding max_request_chars=" not in str(exc):
@@ -444,6 +464,7 @@ def segment_agent(
         correction_instruction=correction_instruction,
         language_context=language_prompt_context(source),
         correction=correction,
+        config=config,
     )
     preliminary = consolidate_exact_duplicates(preliminary)
     validate_segment_chain({"segments": preliminary}, source)

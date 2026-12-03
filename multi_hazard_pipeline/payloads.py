@@ -88,19 +88,24 @@ def resolve_chunk_ids(payload: Any, references: dict[str, str], *, translations:
 
 def correction_payload(
     source: dict[str, Any], previous_answer: dict[str, Any], issues: list[dict[str, Any]],
+    *, include_translations: bool = True,
 ) -> dict[str, Any]:
     """Keep stable identities across correction batches and the previous complete answer."""
     rows = previous_answer.get("rows", previous_answer.get("segments", []))
     references = {citation["chunk_id"]: citation["chunk_id"]
                   for row in rows for citation in row["evidence"]}
+    answer: dict[str, Any] = {
+        "rows": segment_payload(rows, review="rows" in previous_answer, references=references),
+    }
+    if include_translations:
+        answer["translations"] = [
+            {key: chunk[key] for key in ("chunk_id", "source_language", "translated_text") if key in chunk}
+            for chunk in source["chunks"]
+        ]
     return {
         "review_issues": deepcopy(issues),
         "review_chunk_references": {f"c{index}": chunk["chunk_id"] for index, chunk in enumerate(source["chunks"], 1)},
-        "previous_answer": {
-            "rows": segment_payload(rows, review="rows" in previous_answer, references=references),
-            "translations": [{key: chunk[key] for key in ("chunk_id", "source_language", "translated_text")
-                              if key in chunk} for chunk in source["chunks"]],
-        },
+        "previous_answer": answer,
     }
 
 

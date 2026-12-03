@@ -332,3 +332,303 @@ def test_map_check_uses_a_browser_readable_file_uri(tmp_path):
     assert not _plain_path(page).startswith("\\\\?\\")
     assert Path(_plain_path(page)).as_uri().startswith("file:///")
     assert _plain_path(Path("\\\\?\\UNC\\server\\share\\map.html")) == "\\\\server\\share\\map.html"
+
+
+class CroppedTerrainAndBisectionTests(TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.run = _make_run(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_cropped_channel_height_matches_full_dem_and_fast_bisection(self):
+        from scipy.ndimage import label
+        from scipy.spatial import cKDTree
+        from shapely.geometry import LineString
+        from segment_mapping.build import evaluate_parameter
+        from segment_mapping.terrain import ChannelHeightModel, FlowModel
+
+        dem = self.run.dem()
+        line = LineString([(1000, 100), (1000, 700)])
+        model = ChannelHeightModel(dem, [line], max_dist_m=200)
+        self.assertLess(model._local_shape[0], dem.shape[0])
+        self.assertLess(model._local_shape[1], dem.shape[1])
+
+        # Reference full-DEM computation
+        d = np.r_[np.arange(0, line.length, dem.res), line.length]
+        pts = [(p.x, p.y) for p in (line.interpolate(float(v)) for v in d)]
+        zs = [dem.window_min(x, y, 8.0) for x, y in pts]
+        rr, cc = np.where(dem.mask(model.zone) & dem.valid)
+        xs, ys = dem.xy(rr, cc)
+        dist, idx = cKDTree(np.array(pts)).query(np.c_[xs, ys])
+        rel = dem.z[rr, cc] - np.asarray(zs)[idx]
+        seed = np.zeros(dem.shape, bool)
+        near = dist <= max(8.0, dem.res)
+        seed[rr[near], cc[near]] = True
+        for h in (0.0, 2.0, 10.0, 25.0):
+            use = (rel <= h) & (dist <= 200)
+            m = np.zeros(dem.shape, bool)
+            m[rr[use], cc[use]] = True
+            lab, _ = label(m, structure=np.ones((3, 3)))
+            keep = np.unique(lab[seed & m])
+            keep = keep[keep > 0]
+            ref_mask = np.isin(lab, keep) & m
+            self.assertTrue(np.array_equal(model.mask(h), ref_mask), f"mask mismatch at h={h}")
+            self.assertAlmostEqual(model.area_ha(h), float(ref_mask.sum()) * (dem.res ** 2) / 1e4, places=9)
+
+        # Fast bisection uses raster-space terrain_area_ha and polygonizes only once
+        ev = Evaluator(self.run, _spec())
+        expr = {"terrain": {"channels": [{"reach": {"chainage": "hm", "from": 0, "to": 6}}], "max_dist_m": 300, "height_m": "$param"}}
+        self.assertIsNotNone(ev.terrain_area_ha(expr, 5.0))
+        self.assertIsNone(ev.terrain_area_ha({"buffer": {"geom": "bridge", "width": "$param"}}, 6.0))
+        orig_geom = ChannelHeightModel.geom
+        geom_calls = []
+
+        def spy_geom(self_m, h_val):
+            geom_calls.append(h_val)
+            return orig_geom(self_m, h_val)
+
+        ChannelHeightModel.geom = spy_geom
+        try:
+            g, fit = evaluate_parameter(ev, expr, {"fit_area_ha": 3.0, "bounds": [0, 60], "tolerance_pct": 5}, label="2a")
+        finally:
+            ChannelHeightModel.geom = orig_geom
+        self.assertEqual(len(geom_calls), 1)
+        self.assertTrue(g.is_valid and not g.is_empty)
+        self.assertLessEqual(abs(fit["error_pct"]), 5.0)
+        self.assertAlmostEqual(fit["fitted_ha"], g.area / 1e4, places=5)
+
+        # FlowModel cropped bounds matches full-DEM D8 watershed inside the cropped window
+        fm_full = FlowModel(dem)
+        fm_crop = FlowModel(dem, bounds=(500, 50, 1500, 1950))
+        r_full, c_full = fm_full.snap(1000, 500, 20)
+        r_crop, c_crop = fm_crop.snap(1000, 500, 20)
+        self.assertEqual(r_crop, r_full)
+        self.assertLessEqual(abs(int(c_crop) - int(c_full)), 1)
+        ws_crop = fm_crop.watershed(r_crop, c_crop)
+        ws_full = fm_full.watershed(r_crop, c_crop)
+        r0, r1, c0, c1 = fm_crop._window
+        self.assertEqual(ws_crop.shape, dem.shape)
+        self.assertTrue(np.array_equal(ws_crop[r0:r1, c0:c1], ws_full[r0:r1, c0:c1]))
+        self.assertFalse(ws_crop[:r0, :].any() or ws_crop[r1:, :].any())
+
+    def test_negative_height_for_convex_alluvial_fan(self):
+        import rasterio
+        from rasterio.transform import from_origin
+        from shapely.geometry import LineString
+        from segment_mapping.build import evaluate_parameter
+        from segment_mapping.terrain import ChannelHeightModel, Dem
+
+        xs = np.arange(0, 1000, 5) + 2.5
+        ys = np.arange(1000, 0, -5) - 2.5
+        X, Y = np.meshgrid(xs, ys)
+        z = (1000 + 0.01 * Y - 0.02 * np.abs(X - 500)).astype("float32")
+        fan_tif = self.tmp / "data_raw/fan.tif"
+        with rasterio.open(fan_tif, "w", driver="GTiff", width=200, height=200, count=1, dtype="float32",
+                           crs=CRS, transform=from_origin(0, 1000, 5, 5)) as ds:
+            ds.write(z, 1)
+        dem = Dem(fan_tif, name="fan")
+        line = LineString([(500, 100), (500, 500)])
+        model = ChannelHeightModel(dem, [line], max_dist_m=200)
+        self.assertGreater(model.area_ha(0.0), 10.0)
+        self.assertGreater(model.area_ha(-1.5), 0.0)
+        self.assertLess(model.area_ha(-1.5), model.area_ha(0.0))
+
+        self.run.register_raster("fan", "data_raw/fan.tif")
+        ev = Evaluator(self.run, {"refs": {"fan_line": {"line": [[500, 100], [500, 500]]}}})
+        expr = {"terrain": {"dem": "fan", "channels": ["fan_line"], "max_dist_m": 200, "height_m": "$param"}}
+        g, fit = evaluate_parameter(ev, expr, {"fit_area_ha": 10.0, "bounds": [-2, 60], "tolerance_pct": 5}, label="fan")
+        self.assertTrue(g.is_valid and not g.is_empty)
+        self.assertLess(fit["parameter_value"], 0.0)
+        self.assertLessEqual(abs(fit["error_pct"]), 5.0)
+
+
+class RawPunctuationQuoteTests(TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.run = _make_run(self.tmp)
+        write_json(self.tmp / "data_raw/report_text.json", [
+            dict(pdf_page=1, printed_page=10,
+                 text="Zwischen hm 4 – hm 6 traten „Lochmure“-Ablagerungen im Bereich 2015 – 2016 auf.\n"
+                      "Tiefenund Seitenerosion zwischen hm 8 – hm 12 entlang des gesamten Grabenlaufes.\n"),
+        ])
+        self.run = Run(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_resolve_quote_preserves_endash_and_quotes(self):
+        q = resolve_quote(self.run, {"text": "Zwischen hm 4 - hm 6 traten Lochmure-Ablagerungen im Bereich 2015 - 2016 auf."})
+        self.assertTrue(q["verified"], q)
+        self.assertIn("hm 4 – hm 6", q["text"])
+        self.assertIn("2015 – 2016", q["text"])
+        self.assertIn("„Lochmure“", q["text"])
+
+        # Tolerant loose match also preserves original en-dash
+        q_loose = resolve_quote(self.run, {"text": "Tiefen- und Seitenerosion zwischen hm 8 - hm 12 entlang des gesamten Grabenlaufes."})
+        self.assertTrue(q_loose["verified"], q_loose)
+        self.assertIn("hm 8 – hm 12", q_loose["text"])
+
+    def test_import_text_handles_missing_and_synthetic_pdf_tables(self):
+        from segment_mapping.report import import_text
+
+        (self.tmp / "fake.pdf").write_bytes(b"%PDF-1.4 broken")
+        self.run.config["report"] = str(self.tmp / "fake.pdf")
+        self.run.save_config()
+        info = import_text(Run(self.tmp), [dict(text="Seite 10\nTesttext.\n")])
+        self.assertEqual(info["tables"], 0)
+        self.assertEqual(json.loads((self.tmp / "data_raw/report_tables.json").read_text(encoding="utf-8")), [])
+
+
+class FactsDiscoveryTests(TestCase):
+    def setUp(self):
+        import geopandas as gpd
+        from shapely.geometry import LineString, Point, Polygon
+        from segment_mapping.facts import Facts
+
+        self.tmp = Path(tempfile.mkdtemp())
+        self.run = _make_run(self.tmp)
+        write_json(self.tmp / "data_raw/report_text.json", [
+            dict(pdf_page=1, printed_page=10,
+                 text="Im Testbach kam es bei der Moosangerbrücke und beim Sägewerksgebäude zu Schäden.\n"
+                      "Der Hochwasserabfluss erreichte die Hauptfluss-Pegelstelle bei km 12,5.\n"
+                      "Die Bodenzeitung berichtete später darüber.\n"),
+        ])
+        streams = gpd.GeoDataFrame(
+            {"NAME": ["Testbach", "Nebenbach", "Culvertbach", "Hauptfluss"]},
+            geometry=[
+                LineString([(1000, 1900), (1000, 100)]),
+                LineString([(1300, 900), (1000, 700)]),        # tributary inside catchment, 0 m gap
+                LineString([(1300, 1200), (1080, 1000)]),      # culverted tributary inside catchment, 80 m gap
+                LineString([(100, 100), (1900, 100)]),         # receiving river (>1000 m), touching Testbach mouth
+            ],
+            crs=CRS,
+        )
+        self.run.write_layer("streams", streams)
+        bridges = gpd.GeoDataFrame(
+            {"NAME": ["Testbrücke", "Nebenbrücke", "Flussbrücke"]},
+            geometry=[
+                LineString([(990, 500), (1010, 500)]),         # on Testbach
+                LineString([(1145, 790), (1155, 810)]),        # on Nebenbach (added from catchment)
+                LineString([(500, 90), (500, 110)]),           # on Hauptfluss (added as receiving river)
+            ],
+            crs=CRS,
+        )
+        self.run.write_layer("bridges", bridges)
+        local_roads = gpd.GeoDataFrame(
+            {"CLASS": ["municipal", "municipal", "far"]},
+            geometry=[
+                LineString([(940, 500), (1000, 500)]),         # crosses Testbach at hm 4 (left half)
+                LineString([(1000, 500), (1060, 500)]),        # crosses Testbach at hm 4 (right half -> grouped)
+                LineString([(100, 1800), (150, 1800)]),        # far away (>300 m from stream and catchment)
+            ],
+            crs=CRS,
+        )
+        self.run.write_layer("local_roads", local_roads)
+        river_km = gpd.GeoDataFrame(
+            {"FLUSSKM": ["12.5", "99.0"], "GEW_NAME": ["Hauptfluss", "Hauptfluss"]},
+            geometry=[
+                LineString([(700, 95), (700, 105)]),           # tick line on Hauptfluss -> Point candidate
+                Point(1800, 100),                              # unmentioned km
+            ],
+            crs=CRS,
+        )
+        self.run.write_layer("river_km", river_km)
+        places = gpd.GeoDataFrame(
+            {"NAME": ["Moosanger", "Sägewerk", "Boden"]},
+            geometry=[Point(1020, 520), Point(1040, 600), Point(1050, 700)],
+            crs=CRS,
+        )
+        self.run.write_layer("places", places)
+        self.run.config["package"] = {
+            "name": "test",
+            "layers": {
+                "catchments": {"role": "catchment", "name_field": "NAME"},
+                "streams": {"role": "streams", "name_field": "NAME"},
+                "bridges": {"role": "bridges", "name_field": "NAME"},
+                "local_roads": {"role": "roads"},
+                "river_km": {"role": "stream_km"},
+                "places": {"role": "names", "name_field": "NAME"},
+            },
+        }
+        self.run.save_config()
+        self.facts = Facts(Run(self.tmp)).build()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_bridges_on_tributary_and_receiving_river_discovered(self):
+        bridges = {c["name"]: c for c in self.facts["candidates"] if c["kind"] == "bridges"}
+        self.assertIn("Nebenbrücke", bridges)
+        self.assertIn("Flussbrücke", bridges)
+        self.assertIn("crosses", bridges["Nebenbrücke"]["facts"])
+        self.assertIn("crosses", bridges["Flussbrücke"]["facts"])
+
+    def test_unnamed_local_roads_crossing_stream_surfaced(self):
+        roads = [c for c in self.facts["candidates"] if c["kind"] == "roads" and c["layer"] == "local_roads"]
+        self.assertEqual(len(roads), 1, roads)
+        road = roads[0]
+        self.assertIn("crossing Testbach", road["name"])
+        self.assertIn("hm 4.0", road["name"])
+        self.assertIn("crosses", road["facts"])
+        self.assertIn("near_stream", road["facts"])
+
+    def test_stream_km_indexed_when_mentioned(self):
+        skms = [c for c in self.facts["candidates"] if c["kind"] == "stream_km"]
+        self.assertEqual(len(skms), 1, skms)
+        m = skms[0]
+        self.assertTrue(m["id"].startswith("M"))
+        self.assertEqual(m["geom_type"], "Point")
+        self.assertIn("12.5", m["name"])
+        self.assertIn("near_stream", m["facts"])
+
+    def test_strict_german_compound_prefix_matching(self):
+        places = {c["name"] for c in self.facts["candidates"] if c["kind"] == "names"}
+        self.assertIn("Moosanger", places)
+        self.assertIn("Sägewerk", places)
+        self.assertNotIn("Boden", places)  # Bodenzeitung is not a hazard/infrastructure compound
+
+    def test_culverted_tributary_within_100m_detected(self):
+        streams = {c["name"]: c for c in self.facts["candidates"] if c["kind"] == "streams"}
+        main = streams["Testbach"]
+        culv = streams["Culvertbach"]
+        self.assertEqual(culv["facts"].get("flows_into"), main["id"])
+        self.assertAlmostEqual(culv["facts"].get("confluence_gap_m"), 80.0, places=1)
+        trib_entry = next(t for t in main["facts"]["tributaries"] if t["stream"] == culv["id"])
+        self.assertAlmostEqual(trib_entry["confluence_gap_m"], 80.0, places=1)
+
+
+class AdaptiveTemplateTests(TestCase):
+    def test_reach_corridor_widens_max_dist_m_and_bounds_when_fitting_area(self):
+        from segment_mapping.templates import Compiler
+
+        facts = {"candidates": [
+            {"id": "S1", "kind": "streams", "name": "Testbach", "expr": {}, "layer": "streams"},
+            {"id": "C1", "kind": "catchment", "name": "Testbach EZG", "expr": {}, "layer": "catchments"},
+        ]}
+        comp = Compiler(facts, {"main_stream": "S1", "catchment": "C1", "named_features": []}, {}, chainage=True)
+
+        # Explicit fit_report_area=True with no max_dist_m widens corridor beyond 50 m and sets bounds [-2, 60]
+        ans = {"method": "reach_corridor", "args": {"from_point": "hm:0", "to_point": "hm:4"},
+               "parameter": {"report_area_ha": 8.0, "fit_report_area": True, "basis": "report_value"},
+               "is_hypo": 0, "confidence": "medium", "reason_is_hypo": "reported area", "reason_confidence": "reach"}
+        part = comp.compile_part("2", "2a", ans)
+        self.assertGreater(part["geometry"]["terrain"]["max_dist_m"], 50.0)
+        self.assertEqual(part["geometry"]["terrain"]["max_dist_m"], 339.0)
+        self.assertEqual(part["parameter"]["bounds"], [-2, 60])
+
+        # auto_fit=True also widens max_dist_m when unset
+        auto_ans = {"method": "reach_corridor", "args": {"from_point": "hm:0", "to_point": "hm:4"},
+                    "parameter": {"value": 2.0, "basis": "assumption", "report_area_ha": 2.73, "fit_report_area": False},
+                    "is_hypo": 0, "confidence": "medium", "reason_is_hypo": "fan", "reason_confidence": "fan"}
+        auto_part = comp.compile_part("2", "2a", auto_ans, adjust=True, auto_fit=True)
+        self.assertEqual(auto_part["geometry"]["terrain"]["max_dist_m"], 198.0)
+
+        # Explicit max_dist_m is respected; non-fit reach_corridor keeps default 50 m
+        explicit = comp.compile_part("2", "2a", {**ans, "args": {**ans["args"], "max_dist_m": 75}})
+        self.assertEqual(explicit["geometry"]["terrain"]["max_dist_m"], 75.0)
+        non_fit = comp.compile_part("2", "2a", {"method": "reach_corridor", "args": {"from_point": "hm:0", "to_point": "hm:4"},
+                                                "parameter": {"value": 3.0, "basis": "assumption"},
+                                                "is_hypo": 1, "confidence": "low"})
+        self.assertEqual(non_fit["geometry"]["terrain"]["max_dist_m"], 50.0)

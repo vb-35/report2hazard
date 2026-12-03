@@ -56,6 +56,22 @@ class Dem:
         return float(win[use].min()) if use.any() else float("nan")
 
     # ------------------------------------------------------------------ raster <-> vector
+    def window_for(self, geom, pad: int = 1):
+        """Tight (r0, r1, c0, c1, transform) window covering `geom` inside this DEM."""
+        from rasterio.transform import Affine
+
+        if geom is None or geom.is_empty:
+            return 0, 0, 0, 0, self.transform
+        x0, y0, x1, y1 = geom.bounds
+        corners = [self.index(x, y) for x in (x0, x1) for y in (y0, y1)]
+        r0 = max(0, min(r for r, _ in corners) - pad)
+        r1 = min(self.shape[0], max(r for r, _ in corners) + 1 + pad)
+        c0 = max(0, min(c for _, c in corners) - pad)
+        c1 = min(self.shape[1], max(c for _, c in corners) + 1 + pad)
+        if r0 >= r1 or c0 >= c1:
+            return 0, 0, 0, 0, self.transform
+        return r0, r1, c0, c1, self.transform @ Affine.translation(c0, r0)
+
     def mask(self, geom, all_touched: bool = False) -> np.ndarray:
         from rasterio.features import geometry_mask
 
@@ -63,7 +79,7 @@ class Dem:
             return np.zeros(self.shape, bool)
         return ~geometry_mask([geom], out_shape=self.shape, transform=self.transform, all_touched=all_touched)
 
-    def polygonize(self, mask: np.ndarray):
+    def polygonize(self, mask: np.ndarray, transform=None):
         from rasterio.features import shapes
         from shapely.geometry import shape
         from shapely.ops import unary_union
@@ -72,7 +88,8 @@ class Dem:
             from shapely.geometry import Polygon
 
             return Polygon()
-        return unary_union([shape(g) for g, v in shapes(mask.astype("uint8"), mask=mask, transform=self.transform) if v == 1])
+        tr = self.transform if transform is None else transform
+        return unary_union([shape(g) for g, v in shapes(mask.astype("uint8"), mask=mask, transform=tr) if v == 1])
 
     def stats(self, geom) -> dict:
         m = self.mask(geom) & self.valid
@@ -128,30 +145,72 @@ class ChannelHeightModel:
         if within is not None:
             zone = zone.intersection(within)
         self.zone = zone
-        rr, cc = np.where(dem.mask(zone) & dem.valid)
+        r0, r1, c0, c1, local_tr = dem.window_for(zone, pad=1)
+        self._window = (r0, r1, c0, c1)
+        self._local_shape = (r1 - r0, c1 - c0)
+        self._local_transform = local_tr
+        self._zero_connected: np.ndarray | None = None
+        if r0 >= r1 or c0 >= c1:
+            self._lrr = self._lcc = self.rr = self.cc = np.array([], dtype=int)
+            self.dist = self.rel = np.array([], dtype=float)
+            self._local_seed = np.zeros((0, 0), bool)
+            return
+        from rasterio.features import geometry_mask
+
+        zmask = ~geometry_mask([zone], out_shape=self._local_shape, transform=local_tr, all_touched=False)
+        lrr, lcc = np.where(zmask & dem.valid[r0:r1, c0:c1])
+        rr, cc = lrr + r0, lcc + c0
+        self._lrr, self._lcc = lrr, lcc
+        self.rr, self.cc = rr, cc
+        if len(rr) == 0:
+            self.dist = self.rel = np.array([], dtype=float)
+            self._local_seed = np.zeros(self._local_shape, bool)
+            return
         xs, ys = dem.xy(rr, cc)
         dist, idx = cKDTree(np.array(pts)).query(np.c_[xs, ys])
-        self.rr, self.cc, self.dist = rr, cc, dist
+        self.dist = dist
         self.rel = dem.z[rr, cc] - np.asarray(zs)[idx]
-        self.seed = np.zeros(dem.shape, bool)
+        self._local_seed = np.zeros(self._local_shape, bool)
         near = dist <= max(bed_window_m, dem.res)
-        self.seed[rr[near], cc[near]] = True
+        self._local_seed[lrr[near], lcc[near]] = True
 
-    def mask(self, h: float) -> np.ndarray:
+    def _local_mask(self, h: float) -> np.ndarray:
         from scipy.ndimage import label
 
+        if self._local_shape[0] == 0 or self._local_shape[1] == 0:
+            return np.zeros(self._local_shape, bool)
         use = (self.rel <= h) & (self.dist <= self.max_dist)
-        m = np.zeros(self.dem.shape, bool)
-        m[self.rr[use], self.cc[use]] = True
+        m = np.zeros(self._local_shape, bool)
+        m[self._lrr[use], self._lcc[use]] = True
         if not self.connected:
             return m
+        if h < 0:
+            # Convex alluvial fans can have lobes slightly below bed elevation: keep connectivity through rel <= 0.
+            if self._zero_connected is None:
+                self._zero_connected = self._local_mask(0.0)
+            return self._zero_connected & m
         lab, _ = label(m, structure=np.ones((3, 3)))
-        keep = np.unique(lab[self.seed & m])
+        keep = np.unique(lab[self._local_seed & m])
         keep = keep[keep > 0]
         return np.isin(lab, keep) & m
 
+    def mask(self, h: float) -> np.ndarray:
+        full = np.zeros(self.dem.shape, bool)
+        if self._local_shape[0] > 0 and self._local_shape[1] > 0:
+            r0, r1, c0, c1 = self._window
+            full[r0:r1, c0:c1] = self._local_mask(h)
+        return full
+
+    def area_ha(self, h: float) -> float:
+        return float(self._local_mask(h).sum()) * (self.dem.res ** 2) / 1e4
+
     def geom(self, h: float):
-        return self.dem.polygonize(self.mask(h)).intersection(self.zone)
+        lm = self._local_mask(h)
+        if not lm.any():
+            from shapely.geometry import Polygon
+
+            return Polygon()
+        return self.dem.polygonize(lm, transform=self._local_transform).intersection(self.zone)
 
 
 # ============================================================================ D8 watershed
@@ -162,8 +221,19 @@ _D8 = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
 class FlowModel:
     """Priority-flood filled DEM (Barnes et al. 2014, epsilon variant) with D8 receivers and accumulation."""
 
-    def __init__(self, dem: Dem):
-        z = np.where(dem.valid, dem.z, -1e6)  # nodata drains out
+    def __init__(self, dem: Dem, bounds=None):
+        if bounds is None:
+            r0, r1, c0, c1 = 0, dem.shape[0], 0, dem.shape[1]
+        else:
+            from shapely.geometry import box
+
+            geom = box(*bounds) if isinstance(bounds, (tuple, list)) else bounds
+            r0, r1, c0, c1, _ = dem.window_for(geom, pad=1)
+            if r0 >= r1 or c0 >= c1:
+                raise ValueError("FlowModel bounds lie outside the DEM")
+        self._window = (r0, r1, c0, c1)
+        valid = dem.valid[r0:r1, c0:c1]
+        z = np.where(valid, dem.z[r0:r1, c0:c1], -1e6)  # nodata drains out
         nr, nc = z.shape
         f = z.copy()
         done = np.zeros(z.shape, bool)
@@ -211,22 +281,33 @@ class FlowModel:
 
     def snap(self, x, y, radius_m: float):
         dem = self.dem
+        r0, r1, c0, c1 = self._window
         r, c = dem.index(x, y)
+        lr, lc = r - r0, c - c0
+        nr, nc = self.f.shape
         k = max(0, int(np.ceil(radius_m / dem.res)))
-        r0, r1 = max(0, r - k), min(dem.shape[0], r + k + 1)
-        c0, c1 = max(0, c - k), min(dem.shape[1], c + k + 1)
-        win = self.acc[r0:r1, c0:c1]
+        wr0, wr1 = max(0, lr - k), min(nr, lr + k + 1)
+        wc0, wc1 = max(0, lc - k), min(nc, lc + k + 1)
+        win = self.acc[wr0:wr1, wc0:wc1]
         rr, cc = np.unravel_index(np.argmax(win), win.shape)
-        return r0 + rr, c0 + cc
+        return r0 + wr0 + rr, c0 + wc0 + cc
 
     def watershed(self, r: int, c: int) -> np.ndarray:
-        nc = self.dem.shape[1]
+        r0, r1, c0, c1 = self._window
+        lr, lc = r - r0, c - c0
+        nr, nc = self.f.shape
         lab = np.zeros(self.f.size, bool)
-        lab[r * nc + c] = True
-        recl = self.rec
-        for i in self.order.tolist():
-            if not lab[i]:
-                t = recl[i]
-                if t >= 0 and lab[t]:
-                    lab[i] = True
-        return lab.reshape(self.f.shape)
+        if 0 <= lr < nr and 0 <= lc < nc:
+            lab[lr * nc + lc] = True
+            recl = self.rec
+            for i in self.order.tolist():
+                if not lab[i]:
+                    t = recl[i]
+                    if t >= 0 and lab[t]:
+                        lab[i] = True
+        local = lab.reshape(self.f.shape)
+        if (r0, r1, c0, c1) == (0, self.dem.shape[0], 0, self.dem.shape[1]):
+            return local
+        full = np.zeros(self.dem.shape, bool)
+        full[r0:r1, c0:c1] = local
+        return full

@@ -245,6 +245,53 @@ class HonestLocalizationTests(unittest.TestCase):
         calls_for_one = [r for r in model.requests if r["name"] == "segment_placement" and r["payload"]["segment"]["segment"] == "1"]
         self.assertEqual(len(calls_for_one), 2)
 
+    def test_remote_only_providers_disable_data_requests_when_network_disallowed(self):
+        package = json.loads(self.package.read_text())
+        package["acquisition"] = {"providers": [
+            dict(id="remote_arcgis", role="roads", name="roads", type="arcgis", url="https://example.invalid/arcgis"),
+            dict(id="remote_wcs", role="dem", name="dem2", type="wcs", url="https://example.invalid/wcs"),
+        ]}
+        self.package.write_text(json.dumps(package))
+        seen_schemas = []
+
+        class InspectingModel(FakeModel):
+            def complete_json(self, **kwargs):
+                if kwargs["response_schema"]["name"] == "segment_placement":
+                    seen_schemas.append(kwargs["response_schema"])
+                return super().complete_json(**kwargs)
+
+        model = InspectingModel()
+        with patch("segment_mapping.acquisition.acquire_source", side_effect=AssertionError("must not acquire")):
+            result = self.localize(model, allow_network=False, review=False)
+        self.assertEqual(result["status"], "delivered")
+        self.assertEqual(model.calls.count("segment_placement"), 3)
+        self.assertTrue(all(s["schema"]["properties"]["data_requests"]["maxItems"] == 0 for s in seen_schemas))
+        seg_reqs = [r for r in model.requests if r["name"] == "segment_placement"]
+        self.assertTrue(all(r["payload"]["acquisition_providers"] == [] for r in seg_reqs))
+
+    def test_review_call_rejects_out_of_scope_segment_ids(self):
+        from multi_hazard_pipeline.agents.localization_agent import Localizer
+
+        class WrongSegmentReview(FakeModel):
+            def complete_json(self, **kwargs):
+                if kwargs["response_schema"]["name"] == "localization_review":
+                    ans = {"status": "revision_required", "summary": "bad", "source_notes": [],
+                           "issues": [{"segment": "999", "part_id": "999a", "code": "scope", "message": "m", "suggested_action": "a"}]}
+                    kwargs["validate"](ans)
+                    return ans
+                return super().complete_json(**kwargs)
+
+        localizer = Localizer(self.run, self.package, WrongSegmentReview(), vision=False, log=lambda _: None)
+        localizer.prepare()
+        localizer.build_facts()
+        localizer.frame_call()
+        localizer.required_segments.update(s["seg_id"] for s in localizer.run.segments)
+        localizer._process_missing()
+        localizer.assemble()
+        localizer.build()
+        with self.assertRaisesRegex(ValueError, "not in reviewed segments"):
+            localizer.review_call()
+
     def test_report_area_is_compared_without_automatic_fitting(self):
         from segment_mapping.templates import Compiler
         facts = {"candidates": [dict(id="S1", kind="streams", layer="s", name="A", expr="s"),
@@ -340,6 +387,19 @@ class ReviewAndElevationRuleTests(unittest.TestCase):
         review["issues"].append({"segment": "6", "part_id": "6b", "code": "missing_place", "message": "m", "suggested_action": "a"})
         result = split_source_notes(review)
         self.assertEqual((result["status"], len(result["issues"]), len(result["source_notes"])), ("revision_required", 1, 1))
+
+    def test_split_source_notes_reconciles_pass_with_issues_while_preserving_empty_revision(self):
+        from multi_hazard_pipeline.agents.localization_agent import split_source_notes
+
+        contradictory = {
+            "status": "pass", "summary": "s", "source_notes": [],
+            "issues": [{"segment": "1", "part_id": "1a", "code": "missing_place", "message": "m", "suggested_action": "a"}],
+        }
+        normalized = split_source_notes(contradictory)
+        self.assertEqual((normalized["status"], len(normalized["issues"])), ("revision_required", 1))
+        # Empty issues with explicit revision_required must remain revision_required.
+        empty_rev = split_source_notes({"status": "revision_required", "summary": "s", "source_notes": [], "issues": []})
+        self.assertEqual((empty_rev["status"], empty_rev["issues"]), ("revision_required", []))
 
     def test_elevations_are_not_stations_or_distances(self):
         from multi_hazard_pipeline.agents.localization_agent import elevation_misreads

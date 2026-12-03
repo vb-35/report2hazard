@@ -1,6 +1,7 @@
 """Small offline research smoke check. Run with python test_regressions.py."""
 
 import csv
+import importlib
 import json
 import os
 import re
@@ -11,6 +12,7 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier, Event
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -24,10 +26,12 @@ from multi_hazard_pipeline.agents.review_agent import CHECK_NAMES, review_agent
 from multi_hazard_pipeline.agents.segment_agent import (
     CONSOLIDATION_PROMPT, SEGMENTATION_PROMPT, batch_chunks, segment_agent, _verify_nonliteral_citation, _restore_consolidated_evidence,
 )
-from multi_hazard_pipeline.agents.source_agent import source_agent, split_source_chunks
-from multi_hazard_pipeline.agents.translation_agent import translation_agent
+from multi_hazard_pipeline.agents.source_agent import extract_pdf, source_agent, split_source_chunks
+from multi_hazard_pipeline.agents.translation_agent import (
+    filter_glossary_for_batch, load_translation_glossary, project_glossary, translation_agent,
+)
 from multi_hazard_pipeline.config import DEFAULT_CONFIG, TAXONOMY_DECISION_RULES
-from multi_hazard_pipeline.core import read_json, resolve_path, write_json
+from multi_hazard_pipeline.core import read_json, resolve_path, restore_source_quote, write_json
 from multi_hazard_pipeline.errors import PipelineError
 from multi_hazard_pipeline.llm import ChatClient
 from multi_hazard_pipeline.payloads import compact_json, resolve_chunk_ids, source_payload
@@ -685,8 +689,260 @@ def check_consolidation_exclusions():
             _restore_consolidated_evidence(invalid, preliminary, source)
 
 
+def test_tolerant_restore_source_quote():
+    # Soft line-break hyphens, en/em-dashes, curly apostrophes, and trailing punctuation.
+    source_line = "Der Zubrin- ger führte am 12.\u201314. Juli 5\u201410 m\u00b3 Geschiebe aus l\u2019amont."
+    assert restore_source_quote(source_line, "Der Zubringer führte am 12.-14. Juli 5-10 m\u00b3 Geschiebe aus l'amont.") == source_line
+    assert restore_source_quote("Der Zubrin- ger brach aus.", "Zubringer") == "Zubrin- ger"
+    assert restore_source_quote("Der Zubrin\u00adger brach aus.", "Der Zubringer brach aus.") == "Der Zubrin\u00adger brach aus."
+    assert restore_source_quote("Der Zubrin\u00ad ger brach aus.", "Der Zubringer brach aus.") == "Der Zubrin\u00ad ger brach aus."
+    assert restore_source_quote("L\u2019eau et l\u2018\u00e9rosion du torrent.", "L'eau et l'\u00e9rosion du torrent.") == "L\u2019eau et l\u2018\u00e9rosion du torrent."
+    assert restore_source_quote(
+        "Ablagerung oberhalb der Brücke (hm 26,8)",
+        "Ablagerung oberhalb der Brücke (hm 26,8).",
+    ) == "Ablagerung oberhalb der Brücke (hm 26,8)"
+    # Ambiguous and invented quotes must still be rejected.
+    assert restore_source_quote("A\u201eB\u201c and A\u00abB\u00bb", "AB") is None
+    assert restore_source_quote("5\u201310 m und 5\u201410 m", "5-10 m") is None
+    assert restore_source_quote(source_line, "Invented debris flow") is None
+    assert restore_source_quote(source_line, '""') is None
+
+    # Chain validation restores original wording without raising CitationQuoteMismatch.
+    chain = {"segments": [{
+        "segment": 1, "causal_order": 1, "predecessor_segment_ids": [],
+        "event": "Debris flow", "process": "Tributary delivered sediment",
+        "evidence": [{"chunk_id": "c1", "quote": "Der Zubringer führte am 12.-14. Juli 5-10 m\u00b3 Geschiebe"}],
+    }]}
+    validate_segment_chain(chain, {"chunks": [{"chunk_id": "c1", "text": source_line}]})
+    assert chain["segments"][0]["evidence"][0]["quote"] == "Der Zubrin- ger führte am 12.\u201314. Juli 5\u201410 m\u00b3 Geschiebe"
+
+
+def test_sentence_splitting_and_pdf_layout_extraction():
+    # Sentence-boundary splitting preserves exact contiguous offsets and avoids mid-sentence cuts when possible.
+    text = (
+        "Heavy rain fell in the upper catchment. "
+        "Debris mobilized along the steep channel! "
+        "Did the retention basin overflow completely? "
+        "Water spilled over the crest; "
+        "boulders then blocked the valley bridge."
+    )
+    chunks = [{"chunk_id": "doc-page-0001", "document_id": "doc", "filename": "r.txt", "text": text}]
+    parts = split_source_chunks(chunks, 55)
+    assert [part["text"] for part in parts] == [
+        "Heavy rain fell in the upper catchment. ",
+        "Debris mobilized along the steep channel! ",
+        "Did the retention basin overflow completely? ",
+        "Water spilled over the crest; ",
+        "boulders then blocked the valley bridge.",
+    ]
+    assert "".join(part["text"] for part in parts) == text
+    cursor = 0
+    for part in parts:
+        assert part["char_start"] == cursor
+        assert part["char_end"] - part["char_start"] == len(part["text"])
+        cursor = part["char_end"]
+    assert cursor == len(text)
+    reconstructed = list(language._original_chunks(parts))
+    assert len(reconstructed) == 1 and reconstructed[0][0] == text
+
+    # Layout-aware PDF extraction de-interleaves side-by-side captions and lazy-loads PdfReader.
+    with TemporaryDirectory(prefix="hazard-pdf-layout-") as directory:
+        pdf_path = Path(directory) / "captions.pdf"
+        writer = PdfWriter()
+        font = DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        })
+        page = writer.add_blank_page(width=600, height=800)
+        page[NameObject("/Resources")] = DictionaryObject({
+            NameObject("/Font"): DictionaryObject({NameObject("/F1"): font}),
+        })
+        stream = DecodedStreamObject()
+        stream.set_data((
+            "BT /F1 11 Tf "
+            "40 740 Td (Einleitung zum Ereignis im Schnannerbach.) Tj ET\n"
+            "BT /F1 10 Tf "
+            "40 500 Td (Abbildung 14: Murgang im Zubringer) Tj "
+            "0 -14 Td (oberhalb der Bruecke bei hm 26,8.) Tj ET\n"
+            "BT /F1 10 Tf "
+            "330 500 Td (Abbildung 15: Ablagerung an der) Tj "
+            "0 -14 Td (Landesstrasse bei hm 27,5.) Tj ET"
+        ).encode("ascii"))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        writer.write(str(pdf_path))
+
+        source_agent_module = importlib.import_module("multi_hazard_pipeline.agents.source_agent")
+        with patch.object(source_agent_module, "PdfReader", side_effect=AssertionError("PdfReader must stay lazy")):
+            extracted, _ = extract_pdf(pdf_path, "doc", 1)
+        assert len(extracted) == 1
+        extracted_text = extracted[0]["text"]
+        left_caption = "Abbildung 14: Murgang im Zubringer oberhalb der Bruecke bei hm 26,8."
+        right_caption = "Abbildung 15: Ablagerung an der Landesstrasse bei hm 27,5."
+        assert left_caption in extracted_text and right_caption in extracted_text
+        assert extracted_text.index(left_caption) < extracted_text.index(right_caption)
+
+        # Empty pdfplumber page triggers lazy fallback to PdfReader.
+        empty_pdf = Path(directory) / "empty.pdf"
+        empty_writer = PdfWriter()
+        empty_writer.add_blank_page(width=600, height=800)
+        empty_writer.write(str(empty_pdf))
+
+        class FallbackPage:
+            def extract_text(self):
+                return "Fallback text from pypdf."
+
+        class FallbackReader:
+            def __init__(self, _path):
+                self.pages = [FallbackPage()]
+
+        with patch.object(source_agent_module, "PdfReader", side_effect=FallbackReader) as reader_cls:
+            fallback_chunks, _ = extract_pdf(empty_pdf, "doc", 1)
+        assert reader_cls.call_count == 1
+        assert fallback_chunks[0]["text"] == "Fallback text from pypdf."
+
+
+def test_batch_relevant_glossary_filtering():
+    raw_glossary = load_translation_glossary()
+    projected = project_glossary(raw_glossary, {"German"})
+    assert len(projected) == 151
+
+    rich_batch = (
+        "Mehrere Murgänge und eine Hangmure führten zu Verklausungen im Gerinne des Wildbachs. "
+        "Durch Hochwasser und starke Oberflächenabflüsse kam es zu Erosion, Akkumulation und Rutschungen. "
+        "Ein Steinschlag beschädigte das Bauwerk, während Wasser weiter fließt und Schäden hinterließ."
+    )
+    filtered = filter_glossary_for_batch(projected, rich_batch, {"German"})
+    german_terms = {row["German"] for row in filtered}
+    for expected in ("Murgang", "Hangmure", "Verklausung", "Gerinne", "Wildbach", "Hochwasser",
+                     "Oberflächenabfluss", "Erosion", "Akkumulation", "Rutschung", "Steinschlagprozess", "Fließen"):
+        assert expected in german_terms, f"missing expected glossary term {expected!r}"
+    for unrelated in ("Klimaxbaumart", "Deckungsgrad", "Verbissintensität", "Säbelwuchs"):
+        assert unrelated not in german_terms, f"unexpected unrelated term {unrelated!r}"
+    assert len(filtered) < 50
+    assert all(set(row) == {"English", "German"} for row in filtered)
+
+    sparse = filter_glossary_for_batch(projected, "Ein Murgang erreichte den Bach.", {"German"})
+    sparse_terms = {row["German"] for row in sparse}
+    assert "Murgang" in sparse_terms and "Hangmure" in sparse_terms and "Verklausung" in sparse_terms
+    assert "Klimaxbaumart" not in sparse_terms and len(sparse) < 40
+
+    unmatched = filter_glossary_for_batch(projected, "Am Montag gab es starke Niederschläge.", {"German"})
+    assert unmatched == projected
+
+
+def test_concurrent_translation_and_segmentation_batches():
+    class JsonResponse:
+        def __init__(self, payload):
+            self.body = compact_json({"choices": [{"finish_reason": "stop", "message": {"content": compact_json(payload)}}]}).encode("utf-8")
+
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def read(self): return self.body
+
+    with TemporaryDirectory(prefix="hazard-concurrent-batches-") as directory:
+        root = Path(directory)
+        cfg = replace(
+            DEFAULT_CONFIG,
+            batch_max_chars=5000,
+            max_concurrency=3,
+            llm=replace(DEFAULT_CONFIG.llm, api_base_url="https://offline.invalid/v1", stream=False),
+        )
+        llm_client = ChatClient("offline", cfg.llm, root / "timings.jsonl")
+
+        # 1. Concurrent translation batches complete out-of-order yet preserve exact deterministic order.
+        german_chunks = [
+            {"chunk_id": f"doc-page-000{i}", "document_id": "doc", "filename": "report.pdf",
+             "source_type": "pdf", "page": i,
+             "text": (f"Abschnitt {i}: Ein Murgang mobilisierte viel Sediment im Wildbach. " * 45).strip()}
+            for i in (1, 2)
+        ]
+        t_barrier = Barrier(2)
+        t_second_done = Event()
+
+        def translation_endpoint(req, **kwargs):
+            body = json.loads(req.data)
+            payload = json.loads(body["messages"][1]["content"])
+            chunk = payload["chunks"][0]
+            is_first = chunk["text"].startswith("Abschnitt 1:")
+            t_barrier.wait(timeout=5)
+            if is_first:
+                assert t_second_done.wait(timeout=5)
+            answer = {"translations": [{
+                "chunk_id": chunk["chunk_id"],
+                "source_language": "German",
+                "translated_text": f"Translated section {'1' if is_first else '2'}.",
+            }]}
+            if not is_first:
+                t_second_done.set()
+            return JsonResponse(answer)
+
+        with patch.object(urllib.request, "urlopen", side_effect=translation_endpoint):
+            translated = translation_agent(llm_client, {"doc_id": "conc-tr", "chunks": german_chunks}, config=cfg)
+        assert translated["language_analysis"]["translation_request_count"] == 2
+        assert [c["translated_text"] for c in translated["chunks"]] == [
+            "Translated section 1.", "Translated section 2.",
+        ]
+
+        # 2. Concurrent segmentation batches complete out-of-order yet preserve deterministic order before consolidation.
+        seg_chunks = [
+            {"chunk_id": "doc-page-0001", "document_id": "doc", "filename": "report.pdf",
+             "source_type": "pdf", "page": 1, "text": "Heavy rainfall triggered first erosion in the upper reach."},
+            {"chunk_id": "doc-page-0002", "document_id": "doc", "filename": "report.pdf",
+             "source_type": "pdf", "page": 2, "text": "Subsequent debris flow deposited boulders at the lower bridge."},
+        ]
+        seg_cfg = replace(cfg, batch_max_chars=70)
+        s_barrier = Barrier(2)
+        s_second_done = Event()
+        seen_consolidation: list[dict] = []
+
+        def segmentation_endpoint(req, **kwargs):
+            body = json.loads(req.data)
+            schema_name = body["response_format"]["json_schema"]["name"]
+            payload = json.loads(body["messages"][1]["content"])
+            if schema_name == "causal_segments":
+                chunk = payload["chunks"][0]
+                is_first = chunk["page"] == 1
+                s_barrier.wait(timeout=5)
+                if is_first:
+                    assert s_second_done.wait(timeout=5)
+                answer = {"segments": [{
+                    "segment": 1, "causal_order": 1, "predecessor_segment_ids": [],
+                    "event": "Storm",
+                    "process": "Upper reach erosion" if is_first else "Lower bridge deposition",
+                    "evidence": [{"chunk_id": chunk["chunk_id"], "quote": chunk["text"]}],
+                }]}
+                if not is_first:
+                    s_second_done.set()
+                return JsonResponse(answer)
+            assert schema_name == "consolidated_causal_segments"
+            seen_consolidation.append(payload)
+            return JsonResponse({
+                "segments": [
+                    {key: item[key] for key in ("segment", "causal_order", "predecessor_segment_ids", "event", "process")}
+                    | {"source_segment_ids": [item["segment"]]}
+                    for item in payload["batch_segments"]
+                ],
+                "excluded_observations": [],
+            })
+
+        with patch.object(urllib.request, "urlopen", side_effect=segmentation_endpoint):
+            chain = segment_agent(llm_client, {"doc_id": "conc-seg", "chunks": seg_chunks}, seg_cfg)
+        assert len(seen_consolidation) == 1
+        assert [item["process"] for item in seen_consolidation[0]["batch_segments"]] == [
+            "Upper reach erosion", "Lower bridge deposition",
+        ]
+        assert [row["evidence"][0]["chunk_id"] for row in chain["segments"]] == [
+            "doc-page-0001", "doc-page-0002",
+        ]
+
+
 def main():
     check_consolidation_exclusions()
+    test_tolerant_restore_source_quote()
+    test_sentence_splitting_and_pdf_layout_extraction()
+    test_batch_relevant_glossary_filtering()
+    test_concurrent_translation_and_segmentation_batches()
     with (
         TemporaryDirectory(prefix="hazard-smoke-") as directory,
         patch.object(urllib.request.OpenerDirector, "open", blocked_network),

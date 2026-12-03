@@ -491,6 +491,19 @@ class Evaluator:
     def op_terrain(self, a):
         return self._model(a).geom(self.number(a["height_m"]))
 
+    def terrain_area_ha(self, expr, param=None) -> float | None:
+        """Fast raster-space area (ha) for a direct {'terrain': ...} expression, or None for other expressions."""
+        sub = _substitute(expr, param)
+        if not (isinstance(sub, dict) and len(sub) == 1 and "terrain" in sub and isinstance(sub["terrain"], dict)):
+            return None
+        a = sub["terrain"]
+        try:
+            return self._model(a).area_ha(self.number(a["height_m"]))
+        except SpecError:
+            raise
+        except Exception as exc:
+            raise SpecError(f"terrain: {exc}") from exc
+
     def op_watershed(self, a):
         dem = self.run.dem(a.get("dem"))
         if dem.name not in self._flow:

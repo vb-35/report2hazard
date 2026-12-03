@@ -38,6 +38,7 @@ Exact controlled values:
 {TAXONOMY_DECISION_RULES}
 
 Give a short evidence-based classification_rationale, identifying the relevant rule and supporting quote or mechanism.
+When source is supplied, use its cited chunks (and translated_text when present) as surrounding context for each segment's evidence.
 Treat review_issues and correction_instruction as claims to reassess against the supplied evidence and these rules,
 not authoritative replacement labels. Accept a proposed replacement only if supported; otherwise retain or select the supported label,
 including an uncertainty label where appropriate, and briefly explain why. Match quoted evidence rather than chunk IDs
@@ -125,21 +126,58 @@ def classification_agent(
             raise ValueError(f"classification omitted requested segments: {sorted(requested_set - returned)}")
         validate_classification_against_segments(payload, segments, config, returned if review_issues else requested_set)
 
-    correction = correction_payload(previous_source or source or {"chunks": []}, {"rows": existing_rows}, review_issues) if review_issues else {}
-    references = {citation["chunk_id"]: citation["chunk_id"] for item in segments["segments"] for citation in item["evidence"]}
+    include_translations = not (source is not None and (previous_source is None or previous_source == source))
+    correction = (
+        correction_payload(
+            previous_source or source or {"chunks": []},
+            {"rows": existing_rows},
+            review_issues,
+            include_translations=include_translations,
+        )
+        if review_issues
+        else {}
+    )
     response_schema = classification_response_schema(config)
     rows_schema = response_schema["schema"]["properties"]["rows"]
     rows_schema.update(minItems=len(requested), maxItems=len(source_by_id) if review_issues else len(requested))
     rows_schema["items"]["properties"]["segment"]["enum"] = list(source_by_id) if review_issues else requested
 
+    if review_issues:
+        references = {citation["chunk_id"]: citation["chunk_id"] for item in segments["segments"] for citation in item["evidence"]}
+        segments_data = segment_payload(segments["segments"], references=references)
+        source_section = {"source": source_payload(source["chunks"], permanent_ids=True)[0] if source else None}
+    elif source is not None:
+        cited_order: list[str] = []
+        seen_cited: set[str] = set()
+        for item in requested_segments:
+            for citation in item["evidence"]:
+                cid = citation["chunk_id"]
+                if cid not in seen_cited:
+                    seen_cited.add(cid)
+                    cited_order.append(cid)
+        cited_chunks = [chunk for chunk in source.get("chunks", []) if chunk["chunk_id"] in seen_cited]
+        if cited_chunks:
+            projected_source, local_to_perm = source_payload(cited_chunks)
+            local_refs = {perm: local for local, perm in local_to_perm.items()}
+            for cid in cited_order:
+                if cid not in local_refs:
+                    local_refs[cid] = f"c{len(local_refs) + 1}"
+            segments_data = segment_payload(requested_segments, references=local_refs)
+            source_section = {"source": projected_source}
+        else:
+            segments_data = segment_payload(requested_segments)
+            source_section = {}
+    else:
+        segments_data = segment_payload(requested_segments)
+        source_section = {}
+
     payload = client.complete_json(
         system_prompt=_classification_prompt(config),
         user_payload={
-            "segments": segment_payload(segments["segments"] if review_issues else requested_segments,
-                                        references=references if review_issues else None),
+            "segments": segments_data,
             "requested_segment_ids": requested,
             **correction,
-            **({"source": source_payload(source["chunks"], permanent_ids=True)[0] if source else None} if review_issues else {}),
+            **source_section,
             "correction_instruction": normalize_text(correction_instruction or "") or None,
         },
         validate=validate,
