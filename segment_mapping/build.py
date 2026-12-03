@@ -1,6 +1,7 @@
 """Build placements from scripts/placements.json: shapefile, evidence CSV, checks."""
 from __future__ import annotations
 
+import copy
 import csv
 import json
 import math
@@ -62,6 +63,85 @@ def _has_param(expr) -> bool:
     return "$param" in json.dumps(expr)
 
 
+def _with_terrain_max_dist(expr, new_max_dist: float):
+    """Clone a direct {'terrain': ...} expression with a new max_dist_m and matching flat buffer within."""
+    out = copy.deepcopy(expr)
+    terr = out["terrain"]
+    old_d = float(terr["max_dist_m"])
+    terr["max_dist_m"] = float(new_max_dist)
+
+    def _update_buf(node):
+        if isinstance(node, dict) and "buffer" in node and isinstance(node["buffer"], dict):
+            buf = node["buffer"]
+            if buf.get("cap") == "flat" and isinstance(buf.get("distance"), (int, float)) and abs(float(buf["distance"]) - old_d) < 1e-6:
+                buf["distance"] = float(new_max_dist)
+        elif isinstance(node, dict) and "intersection" in node and isinstance(node["intersection"], list):
+            for item in node["intersection"]:
+                _update_buf(item)
+
+    if "within" in terr:
+        _update_buf(terr["within"])
+    return out
+
+
+def _bisect_terrain_fit(ev: Evaluator, expr, parameter: dict, target: float, lo: float, hi: float, tol: float, label: str):
+    """Run one bisection fit; return (geom, fit, a_lo, a_hi, err_msg)."""
+    fast_area = getattr(ev, "terrain_area_ha", None)
+    probe_lo = fast_area(expr, lo) if fast_area is not None else None
+
+    def area(v):
+        if probe_lo is not None:
+            return fast_area(expr, v)
+        return polygons_only(ev.geom(expr, v)).area / 1e4
+
+    a_lo = probe_lo if probe_lo is not None else area(lo)
+    a_hi = area(hi)
+    increasing = a_hi >= a_lo
+    best, it = None, -1  # it + 1 = bisection steps
+    if not (min(a_lo, a_hi) <= target <= max(a_lo, a_hi)):
+        # The closest reachable area may still be within tolerance; otherwise the target cannot be fitted.
+        best = min((lo, a_lo), (hi, a_hi), key=lambda va: abs(va[1] - target))
+        if abs(best[1] - target) / target * 100 > tol:
+            return (
+                None,
+                None,
+                a_lo,
+                a_hi,
+                f"{label}: target {target} ha outside the range reachable within bounds {lo}–{hi} "
+                f"({a_lo:.4f}–{a_hi:.4f} ha); widen 'bounds' or change the method",
+            )
+    cur_lo, cur_hi = lo, hi
+    for it in range(0 if best else 40):
+        mid = (cur_lo + cur_hi) / 2
+        a = area(mid)
+        if best is None or abs(a - target) < abs(best[1] - target):
+            best = (mid, a)
+        if abs(a - target) / target * 100 < tol / 20:
+            break
+        if (a < target) == increasing:
+            cur_lo = mid
+        else:
+            cur_hi = mid
+    value, _ = best
+    final_geom = ev.geom(expr, value)
+    fitted = polygons_only(final_geom).area / 1e4
+    err = 100 * (fitted - target) / target
+    fit = dict(target_ha=target, fitted_ha=round(fitted, 6), parameter_value=round(value, 6), error_pct=round(err, 3),
+               tolerance_pct=tol, within_tolerance=abs(err) <= tol, search_bounds=parameter.get("bounds", [0, 100]),
+               iterations=it + 1, parameter_name=parameter.get("name", ""), unit=parameter.get("unit", ""),
+               independent_check=False, note="Fitted to the report value; agreement is by construction, not validation."
+               + (f" The closest fit differs {err:+.1f}% from the report area." if abs(err) > 5 else ""))
+    if abs(err) > tol:
+        return (
+            final_geom,
+            fit,
+            a_lo,
+            a_hi,
+            f"{label}: best fit {fitted:.4f} ha differs {err:.2f}% from target {target} ha (> {tol}%)",
+        )
+    return final_geom, fit, a_lo, a_hi, None
+
+
 def evaluate_parameter(ev: Evaluator, expr, parameter: dict | None, label: str = ""):
     """Return (geometry, fit_info|None). parameter: {"value": v} or {"fit_area_ha": T, "bounds": [lo, hi]}."""
     if not parameter:
@@ -72,47 +152,35 @@ def evaluate_parameter(ev: Evaluator, expr, parameter: dict | None, label: str =
         target = float(parameter["fit_area_ha"])
         lo, hi = [float(v) for v in parameter.get("bounds", [0, 100])]
         tol = float(parameter.get("tolerance_pct", 5))
-        fast_area = getattr(ev, "terrain_area_ha", None)
-        probe_lo = fast_area(expr, lo) if fast_area is not None else None
-
-        def area(v):
-            if probe_lo is not None:
-                return fast_area(expr, v)
-            return polygons_only(ev.geom(expr, v)).area / 1e4
-
-        a_lo = probe_lo if probe_lo is not None else area(lo)
-        a_hi = area(hi)
-        increasing = a_hi >= a_lo
-        best, it = None, -1  # it + 1 = bisection steps
-        if not (min(a_lo, a_hi) <= target <= max(a_lo, a_hi)):
-            # The closest reachable area may still be within tolerance; otherwise the target cannot be fitted.
-            best = min((lo, a_lo), (hi, a_hi), key=lambda va: abs(va[1] - target))
-            if abs(best[1] - target) / target * 100 > tol:
-                raise SpecError(f"{label}: target {target} ha outside the range reachable within bounds {lo}–{hi} "
-                                f"({a_lo:.4f}–{a_hi:.4f} ha); widen 'bounds' or change the method")
-        for it in range(0 if best else 40):
-            mid = (lo + hi) / 2
-            a = area(mid)
-            if best is None or abs(a - target) < abs(best[1] - target):
-                best = (mid, a)
-            if abs(a - target) / target * 100 < tol / 20:
-                break
-            if (a < target) == increasing:
-                lo = mid
+        final_geom, fit, a_lo, a_hi, err_msg = _bisect_terrain_fit(ev, expr, parameter, target, lo, hi, tol, label)
+        if err_msg is None:
+            return final_geom, fit
+        if (
+            parameter.get("adaptive_max_dist")
+            and isinstance(expr, dict)
+            and len(expr) == 1
+            and isinstance(expr.get("terrain"), dict)
+            and isinstance(expr["terrain"].get("max_dist_m"), (int, float))
+        ):
+            cur_d = float(expr["terrain"]["max_dist_m"])
+            if target > max(a_lo, a_hi):
+                candidates = [d for d in (100.0, 150.0, 250.0, 400.0, 500.0) if d > cur_d]
             else:
-                hi = mid
-        value, _ = best
-        final_geom = ev.geom(expr, value)
-        fitted = polygons_only(final_geom).area / 1e4
-        err = 100 * (fitted - target) / target
-        fit = dict(target_ha=target, fitted_ha=round(fitted, 6), parameter_value=round(value, 6), error_pct=round(err, 3),
-                   tolerance_pct=tol, within_tolerance=abs(err) <= tol, search_bounds=parameter.get("bounds", [0, 100]),
-                   iterations=it + 1, parameter_name=parameter.get("name", ""), unit=parameter.get("unit", ""),
-                   independent_check=False, note="Fitted to the report value; agreement is by construction, not validation."
-                   + (f" The closest fit differs {err:+.1f}% from the report area." if abs(err) > 5 else ""))
-        if abs(err) > tol:
-            raise SpecError(f"{label}: best fit {fitted:.4f} ha differs {err:.2f}% from target {target} ha (> {tol}%)")
-        return final_geom, fit
+                candidates = [d for d in (200.0, 150.0, 100.0, 75.0, 50.0) if d < cur_d]
+            best_passing = None
+            for d in candidates:
+                cand_expr = _with_terrain_max_dist(expr, d)
+                cg, cfit, _, _, cerr = _bisect_terrain_fit(ev, cand_expr, parameter, target, lo, hi, tol, label)
+                if cerr is None and cfit is not None:
+                    cfit["fitted_max_dist_m"] = d
+                    cfit["note"] = (cfit["note"] + f" Lateral search limit adjusted from {cur_d:g} m to {d:g} m to fit the reported area.").strip()
+                    if best_passing is None or abs(cfit["error_pct"]) < abs(best_passing[1]["error_pct"]):
+                        best_passing = (cg, cfit)
+                    if abs(cfit["error_pct"]) <= 5.0:
+                        break
+            if best_passing is not None:
+                return best_passing
+        raise SpecError(err_msg)
     if "value" in parameter:
         return ev.geom(expr, parameter["value"]), None
     raise SpecError(f"{label}: parameter needs 'value' or 'fit_area_ha'")
@@ -283,7 +351,7 @@ KNOWN_KEYS = {
              "figures", "georef", "tables", "quotes", "visual_notes", "image_date_relevance", "visual_identification_method",
              "georeferencing_limitations", "geom_basis", "data_src", "rep_value", "rep_page", "reasoning", "uncertainty", "alternatives",
              "reason_placement", "reason_is_hypo", "reason_confidence", "fit_from", "checks", "comment", "method", "method_args"},
-    "parameter": {"name", "unit", "value", "fit_area_ha", "bounds", "tolerance_pct", "sensitivity"},
+    "parameter": {"name", "unit", "value", "fit_area_ha", "bounds", "tolerance_pct", "sensitivity", "adaptive_max_dist"},
     "check": {"label", "measure", "report_value", "report_text", "page", "kind", "note"},
     "data_gap": {"searched", "result", "effect"},
     "visual": {"figure", "kind", "pdf_page", "printed_page", "evidence_type", "caption", "observation", "date_relevance", "method"},
@@ -398,7 +466,8 @@ def build(run: Run, only: list[str] | None = None, write: bool = True) -> dict:
                 chosen = fit["parameter_value"] if fit else par.get("value")
                 if chosen is not None and all(abs(v - chosen) > 1e-9 for v in vals):
                     vals.append(chosen)
-                built["sensitivity"] = sensitivity(ev, part["geometry"], sorted(vals))
+                sens_expr = _with_terrain_max_dist(part["geometry"], fit["fitted_max_dist_m"]) if fit and fit.get("fitted_max_dist_m") is not None else part["geometry"]
+                built["sensitivity"] = sensitivity(ev, sens_expr, sorted(vals))
         except Exception as exc:
             errors.append(f"{pid}: geometry failed: {exc}")
             continue

@@ -409,3 +409,42 @@ class ReviewAndElevationRuleTests(unittest.TestCase):
         part["quotes"].append({"text": "Die Erosionsstrecke beginnt bei hm 15."})  # also a quoted station: not flagged
         self.assertEqual([m.split("=")[0] for m in elevation_misreads(part)], ["args.to_point", "args.max_dist_m"])
         self.assertEqual(elevation_misreads({"args": {"from_point": "hm:6"}, "quotes": [{"text": "bei hm 6 auf 1.200 m ü. A."}]}), [])
+
+    def test_hm_unit_misreads_flags_10x_and_100x_metre_conversions(self):
+        from multi_hazard_pipeline.agents.localization_agent import hm_unit_misreads
+
+        # Real Seigesbach seg 5b case: '450 m' misconverted as hm:45.0 instead of hm:4.5
+        bad_10x = {
+            "args": {"stream": "S1", "from_point": "hm:45.0", "to_point": "mouth"},
+            "quotes": [{"text": "auf einer Gesamtlänge von ca. 450 m mit Geschiebe verfüllt"}],
+        }
+        errs = hm_unit_misreads(bad_10x)
+        self.assertEqual(len(errs), 1)
+        self.assertIn("hm:4.5", errs[0])
+
+        # 100x raw-metres-as-hm error and km conversion error
+        bad_100x = {
+            "args": {"from_point": "hm:450", "to_point": "mouth"},
+            "quotes": [{"text": "über eine Länge von 450 Metern verschottert"}],
+        }
+        self.assertEqual(len(hm_unit_misreads(bad_100x)), 1)
+        bad_km = {
+            "args": {"from_point": "hm:45", "to_point": "mouth"},
+            "quotes": [{"text": "Ablagerung auf 0,45 km Fließstrecke"}],
+        }
+        self.assertEqual(len(hm_unit_misreads(bad_km)), 1)
+
+        # Correct conversion hm:4.5, explicit hm citation in quotes or extra_text, elevations, and small depths pass cleanly
+        self.assertEqual(hm_unit_misreads({
+            "args": {"from_point": "hm:4.5", "to_point": "mouth"},
+            "quotes": [{"text": "auf einer Gesamtlänge von ca. 450 m mit Geschiebe verfüllt"}],
+        }), [])
+        self.assertEqual(hm_unit_misreads(bad_10x, extra_text="Oberlauf bis hm 45,0 dokumentiert."), [])
+        self.assertEqual(hm_unit_misreads({
+            "args": {"from_point": "hm:150"},
+            "quotes": [{"text": "Anbrüche auf 1.500 m Seehöhe"}],
+        }), [])
+        self.assertEqual(hm_unit_misreads({
+            "args": {"from_point": "hm:0.8"},
+            "quotes": [{"text": "Höhe der Verschotterung bis zu 8 m."}],
+        }), [])

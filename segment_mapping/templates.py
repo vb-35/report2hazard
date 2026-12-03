@@ -188,7 +188,7 @@ class Compiler:
         uses_param = m in PARAMS
         report_area = par.get("report_area_ha")
         fitting = bool(report_area and par.get("fit_report_area", False) and m in ("reach_corridor", "valley_floor"))
-        g, layers = self._geometry(m, a, fit_area_ha=float(report_area) if fitting else None), set()
+        g, layers = self._geometry(m, a), set()
         if m == "feature":
             kind = self.cands[self._cand(a["candidate"])].get("geom_type", "")
             uses_param = "Polygon" not in kind
@@ -202,6 +202,8 @@ class Compiler:
                 # Lower bound -2 m accommodates convex alluvial fans where fan lobes lie slightly below channel bed.
                 parameter = {"name": name, "unit": "m", "fit_area_ha": float(report_area), "bounds": [-2, 60],
                              "tolerance_pct": FIT_ACCEPT_PCT}
+                if m in ("reach_corridor", "valley_floor") and not a.get("max_dist_m"):
+                    parameter["adaptive_max_dist"] = True
             else:
                 v = par.get("value")
                 if v is None or v <= 0:
@@ -322,7 +324,7 @@ class Compiler:
             names.append(self._layer("buildings"))
         return "; ".join(dict.fromkeys(names)) or "provided spatial package"
 
-    def _geometry(self, m, a, *, fit_area_ha: float | None = None):
+    def _geometry(self, m, a):
         P = "$param"
         if m == "report_outline":
             return self.figures[a["candidate"]]["geometry"]
@@ -354,13 +356,7 @@ class Compiler:
                 line = {"between": {"line": s, "from": self.point(f, line=s), "to": self.point(t, line=s)}}
                 if s != "main":
                     self.near_checks.extend((s, tok) for tok in (f, t) if str(tok).startswith("hm:"))
-            if a["max_dist_m"]:
-                max_dist = float(a["max_dist_m"])
-            elif fit_area_ha and fit_area_ha > 0:
-                max_dist = max(50.0, min(500.0, float(round(math.sqrt(fit_area_ha * 10000) * 1.2))))
-            else:
-                max_dist = 50.0
-            terr = {"channels": [line], "max_dist_m": max_dist, "height_m": P}
+            terr = {"channels": [line], "max_dist_m": float(a["max_dist_m"] or 50), "height_m": P}
             if a["within_catchment"]:
                 terr["within"] = "catch"
             return {"terrain": terr}
@@ -369,7 +365,7 @@ class Compiler:
             if not river:
                 raise TemplateError("valley_floor needs args.river (or a receiving_river in the frame)")
             river = self._cand(river, ("streams",))
-            line = {"between": {"line": river, "from": self.point(a["upstream"]), "to": self.point(a["downstream"])}}
+            line = {"between": {"line": river, "from": self.point(a["upstream"], line=river), "to": self.point(a["downstream"], line=river)}}
             self.near_checks.extend((river, tok) for tok in (a["upstream"], a["downstream"]) if str(tok).startswith("hm:"))
             within = {"buffer": {"geom": line, "distance": float(a["max_dist_m"] or 300), "cap": "flat"}}
             if a["side"]:

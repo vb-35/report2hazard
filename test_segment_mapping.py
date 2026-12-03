@@ -600,35 +600,131 @@ class FactsDiscoveryTests(TestCase):
 
 
 class AdaptiveTemplateTests(TestCase):
-    def test_reach_corridor_widens_max_dist_m_and_bounds_when_fitting_area(self):
+    def test_adaptive_max_dist_flag_and_valley_floor_river_endpoints(self):
         from segment_mapping.templates import Compiler
 
         facts = {"candidates": [
             {"id": "S1", "kind": "streams", "name": "Testbach", "expr": {}, "layer": "streams"},
+            {"id": "S2", "kind": "streams", "name": "ReceivingRiver", "expr": {}, "layer": "streams"},
             {"id": "C1", "kind": "catchment", "name": "Testbach EZG", "expr": {}, "layer": "catchments"},
         ]}
-        comp = Compiler(facts, {"main_stream": "S1", "catchment": "C1", "named_features": []}, {}, chainage=True)
+        comp = Compiler(facts, {"main_stream": "S1", "receiving_river": "S2", "catchment": "C1", "named_features": []}, {}, chainage=True)
 
-        # Explicit fit_report_area=True with no max_dist_m widens corridor beyond 50 m and sets bounds [-2, 60]
+        # Fitting without explicit max_dist_m keeps 50 m default initially and enables adaptive_max_dist fallback + [-2, 60] bounds
         ans = {"method": "reach_corridor", "args": {"from_point": "hm:0", "to_point": "hm:4"},
                "parameter": {"report_area_ha": 8.0, "fit_report_area": True, "basis": "report_value"},
                "is_hypo": 0, "confidence": "medium", "reason_is_hypo": "reported area", "reason_confidence": "reach"}
         part = comp.compile_part("2", "2a", ans)
-        self.assertGreater(part["geometry"]["terrain"]["max_dist_m"], 50.0)
-        self.assertEqual(part["geometry"]["terrain"]["max_dist_m"], 339.0)
+        self.assertEqual(part["geometry"]["terrain"]["max_dist_m"], 50.0)
+        self.assertTrue(part["parameter"].get("adaptive_max_dist"))
         self.assertEqual(part["parameter"]["bounds"], [-2, 60])
 
-        # auto_fit=True also widens max_dist_m when unset
+        # auto_fit=True also enables adaptive_max_dist when unset
         auto_ans = {"method": "reach_corridor", "args": {"from_point": "hm:0", "to_point": "hm:4"},
                     "parameter": {"value": 2.0, "basis": "assumption", "report_area_ha": 2.73, "fit_report_area": False},
                     "is_hypo": 0, "confidence": "medium", "reason_is_hypo": "fan", "reason_confidence": "fan"}
         auto_part = comp.compile_part("2", "2a", auto_ans, adjust=True, auto_fit=True)
-        self.assertEqual(auto_part["geometry"]["terrain"]["max_dist_m"], 198.0)
+        self.assertEqual(auto_part["geometry"]["terrain"]["max_dist_m"], 50.0)
+        self.assertTrue(auto_part["parameter"].get("adaptive_max_dist"))
 
-        # Explicit max_dist_m is respected; non-fit reach_corridor keeps default 50 m
+        # Explicit max_dist_m disables adaptive override; non-fit reach_corridor keeps default 50 m
         explicit = comp.compile_part("2", "2a", {**ans, "args": {**ans["args"], "max_dist_m": 75}})
         self.assertEqual(explicit["geometry"]["terrain"]["max_dist_m"], 75.0)
+        self.assertNotIn("adaptive_max_dist", explicit["parameter"])
         non_fit = comp.compile_part("2", "2a", {"method": "reach_corridor", "args": {"from_point": "hm:0", "to_point": "hm:4"},
                                                 "parameter": {"value": 3.0, "basis": "assumption"},
                                                 "is_hypo": 1, "confidence": "low"})
         self.assertEqual(non_fit["geometry"]["terrain"]["max_dist_m"], 50.0)
+
+        # valley_floor resolves 'mouth'/'source' on args.river (not 'main') and sets adaptive_max_dist when fitting
+        vf_ans = {"method": "valley_floor", "args": {"river": "S2", "upstream": "confluence:S1", "downstream": "mouth"},
+                  "parameter": {"report_area_ha": 2.73, "fit_report_area": True, "basis": "report_value"},
+                  "is_hypo": 0, "confidence": "medium", "reason_is_hypo": "fan", "reason_confidence": "fan"}
+        vf_part = comp.compile_part("2", "2b", vf_ans)
+        self.assertEqual(vf_part["geometry"]["terrain"]["channels"][0]["between"]["to"], {"start": "S2"})
+        self.assertTrue(vf_part["parameter"].get("adaptive_max_dist"))
+
+    def test_evaluate_parameter_adapts_max_dist_widening_and_tightening(self):
+        import tempfile
+        from pathlib import Path
+        import numpy as np
+        import rasterio
+        from rasterio.transform import from_origin
+        from shapely.geometry import LineString, Point
+        from segment_mapping.build import evaluate_parameter
+        from segment_mapping.terrain import ChannelHeightModel, Dem
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 10 m grid, 600 m x 600 m: channel along x=300, y=100..500 (400 m long)
+            # Gentle slope within |x-300| <= 120 m (z = 100 + 0.05*|dx|), then sudden drop to z=99.0 beyond |dx| > 140 m
+            # (simulating a convex alluvial fan bordering a lower receiving-river valley floor).
+            nx = ny = 60
+            res = 10.0
+            xs = (np.arange(nx) + 0.5) * res
+            ys = 600.0 - (np.arange(ny) + 0.5) * res
+            xx, _ = np.meshgrid(xs, ys)
+            dx = np.abs(xx - 300.0)
+            z = np.where(dx <= 140.0, 100.0 + 0.05 * dx, 99.0)
+            dem_path = Path(tmp) / "fan.tif"
+            with rasterio.open(
+                dem_path, "w", driver="GTiff", height=ny, width=nx, count=1, dtype="float64",
+                crs="EPSG:32632", transform=from_origin(0.0, 600.0, res, res),
+            ) as ds:
+                ds.write(z, 1)
+            dem = Dem(dem_path)
+            channel = LineString([(300.0, 100.0), (300.0, 500.0)])
+
+            # Degenerate Point part is skipped cleanly by ChannelHeightModel alongside a valid line
+            chm = ChannelHeightModel(dem, [Point(300.0, 100.0), channel], max_dist_m=50.0)
+            self.assertGreater(chm.area_ha(5.0), 0.0)
+
+            class _FakeEv:
+                def __init__(self):
+                    self._models = {}
+
+                def _model(self, terr):
+                    key = (float(terr["max_dist_m"]), str(terr.get("within")))
+                    if key not in self._models:
+                        within = channel.buffer(float(terr["max_dist_m"]), cap_style="flat") if terr.get("within") else None
+                        self._models[key] = ChannelHeightModel(dem, [channel], float(terr["max_dist_m"]), within=within)
+                    return self._models[key]
+
+                def terrain_area_ha(self, expr, param=None):
+                    return self._model(expr["terrain"]).area_ha(float(param))
+
+                def geom(self, expr, param=None):
+                    return self._model(expr["terrain"]).geom(float(param))
+
+            ev = _FakeEv()
+            # 1) Widening: target 6.0 ha exceeds 400 m x 100 m = 4.0 ha capacity at max_dist_m=50 -> widens to 100 m
+            expr_narrow = {"terrain": {"channels": ["S1"], "max_dist_m": 50.0, "height_m": "$param"}}
+            param = {"name": "height_above_channel_m", "unit": "m", "fit_area_ha": 6.0, "bounds": [-2, 60],
+                     "tolerance_pct": 25.0, "adaptive_max_dist": True}
+            geom_w, fit_w = evaluate_parameter(ev, expr_narrow, param, label="widen")
+            self.assertGreater(fit_w["fitted_max_dist_m"], 50.0)
+            self.assertLessEqual(abs(fit_w["error_pct"]), 10.0)
+            self.assertAlmostEqual(geom_w.area / 1e4, 6.0, delta=0.5)
+
+            # 2) Tightening: at max_dist_m=280, connecting across dx=140 jumps straight into the z=99 valley floor
+            # (causing a huge step jump past 2.5 ha if a higher threshold bridges it). Force step jump by raising a levee at dx=130.
+            z_levee = np.where(dx <= 10.0, 100.0, np.where(dx <= 120.0, 100.0 + 0.03 * dx, np.where(dx <= 130.0, 100.5, 99.0)))
+            with rasterio.open(
+                dem_path, "w", driver="GTiff", height=ny, width=nx, count=1, dtype="float64",
+                crs="EPSG:32632", transform=from_origin(0.0, 600.0, res, res),
+            ) as ds:
+                ds.write(z_levee, 1)
+            dem = Dem(dem_path)
+            ev._models.clear()
+            expr_wide = {
+                "terrain": {
+                    "channels": ["S1"],
+                    "max_dist_m": 280.0,
+                    "within": {"buffer": {"geom": "S1", "distance": 280.0, "cap": "flat"}},
+                    "height_m": "$param",
+                }
+            }
+            param_t = {"name": "height_above_channel_m", "unit": "m", "fit_area_ha": 2.5, "bounds": [-2, 60],
+                       "tolerance_pct": 25.0, "adaptive_max_dist": True}
+            geom_t, fit_t = evaluate_parameter(ev, expr_wide, param_t, label="tighten")
+            self.assertLessEqual(abs(fit_t["error_pct"]), 25.0)
+            self.assertAlmostEqual(geom_t.area / 1e4, 2.5, delta=0.6)

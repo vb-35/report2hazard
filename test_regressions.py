@@ -937,10 +937,71 @@ def test_concurrent_translation_and_segmentation_batches():
         ]
 
 
+def test_narrow_caption_gutter_deinterleaves_without_splitting_justified_prose():
+    from multi_hazard_pipeline.agents.source_agent import _extract_pdf_page_text
+
+    class _CaptionPage:
+        width = 595.22
+
+        def extract_words(self):
+            # Reproduces Schnannerbach p.6: 11.5 pt gap between Abb. 14 and Abb. 15 captions (~3 pt intra-word gaps),
+            # followed by justified body prose with uniform 10.8 pt gaps across the line.
+            return [
+                # Line 1: Abb 14 (x=85.1..308.9) | 11.5 pt gap | Abb 15 (x=320.4..523.9)
+                {"text": "Abbildung", "x0": 85.1, "x1": 135.0, "top": 348.0, "bottom": 359.0},
+                {"text": "14:", "x0": 138.0, "x1": 154.0, "top": 348.0, "bottom": 359.0},
+                {"text": "Runsenerosion", "x0": 157.0, "x1": 230.0, "top": 348.0, "bottom": 359.0},
+                {"text": "in", "x0": 233.0, "x1": 243.0, "top": 348.0, "bottom": 359.0},
+                {"text": "Schutthalden", "x0": 246.0, "x1": 308.9, "top": 348.0, "bottom": 359.0},
+                {"text": "Abbildung", "x0": 320.4, "x1": 370.0, "top": 348.0, "bottom": 359.0},
+                {"text": "15:", "x0": 373.0, "x1": 389.0, "top": 348.0, "bottom": 359.0},
+                {"text": "Geschiebeumlagerung", "x0": 392.0, "x1": 502.0, "top": 348.0, "bottom": 359.0},
+                {"text": "(hm", "x0": 505.0, "x1": 523.9, "top": 348.0, "bottom": 359.0},
+                # Line 2: (hm 26,8) (x=156..203) | 188.3 pt gap | 27,5) (x=391.3..416.4)
+                {"text": "(hm", "x0": 156.0, "x1": 175.0, "top": 360.6, "bottom": 371.6},
+                {"text": "26,8)", "x0": 178.0, "x1": 203.0, "top": 360.6, "bottom": 371.6},
+                {"text": "27,5)", "x0": 391.3, "x1": 416.4, "top": 360.6, "bottom": 371.6},
+                # Justified body prose: uniform 10.8 pt gaps across both lines
+                {"text": "Sowohl", "x0": 85.1, "x1": 124.4, "top": 415.1, "bottom": 427.1},
+                {"text": "in", "x0": 135.2, "x1": 144.6, "top": 415.1, "bottom": 427.1},
+                {"text": "den", "x0": 155.4, "x1": 175.4, "top": 415.1, "bottom": 427.1},
+                {"text": "Zubringern", "x0": 186.2, "x1": 244.3, "top": 415.1, "bottom": 427.1},
+                {"text": "als", "x0": 255.1, "x1": 270.4, "top": 415.1, "bottom": 427.1},
+                {"text": "auch", "x0": 281.2, "x1": 307.3, "top": 415.1, "bottom": 427.1},
+                {"text": "im", "x0": 318.1, "x1": 330.8, "top": 415.1, "bottom": 427.1},
+                {"text": "Hauptgerinne", "x0": 341.6, "x1": 413.6, "top": 415.1, "bottom": 427.1},
+                {"text": "dominierte", "x0": 424.4, "x1": 480.5, "top": 415.1, "bottom": 427.1},
+                {"text": "fluviatiler", "x0": 491.3, "x1": 538.6, "top": 415.1, "bottom": 427.1},
+                {"text": "Feststofftransport", "x0": 85.1, "x1": 185.0, "top": 435.8, "bottom": 447.8},
+                {"text": "während", "x0": 195.8, "x1": 245.0, "top": 435.8, "bottom": 447.8},
+                {"text": "des", "x0": 255.8, "x1": 275.0, "top": 435.8, "bottom": 447.8},
+                {"text": "lang", "x0": 285.8, "x1": 308.0, "top": 435.8, "bottom": 447.8},
+                {"text": "andauernden", "x0": 318.8, "x1": 390.0, "top": 435.8, "bottom": 447.8},
+                {"text": "Ereignisses", "x0": 400.8, "x1": 465.0, "top": 435.8, "bottom": 447.8},
+                {"text": "im", "x0": 475.8, "x1": 490.0, "top": 435.8, "bottom": 447.8},
+                {"text": "Bach.", "x0": 500.8, "x1": 538.6, "top": 435.8, "bottom": 447.8},
+            ]
+
+        def extract_text(self):
+            return "fallback"
+
+    extracted = _extract_pdf_page_text(_CaptionPage())
+    lines = extracted.splitlines()
+    assert lines[:4] == [
+        "Abbildung 14: Runsenerosion in Schutthalden",
+        "(hm 26,8)",
+        "Abbildung 15: Geschiebeumlagerung (hm",
+        "27,5)",
+    ], lines
+    assert lines[4] == "Sowohl in den Zubringern als auch im Hauptgerinne dominierte fluviatiler"
+    assert lines[5] == "Feststofftransport während des lang andauernden Ereignisses im Bach."
+
+
 def main():
     check_consolidation_exclusions()
     test_tolerant_restore_source_quote()
     test_sentence_splitting_and_pdf_layout_extraction()
+    test_narrow_caption_gutter_deinterleaves_without_splitting_justified_prose()
     test_batch_relevant_glossary_filtering()
     test_concurrent_translation_and_segmentation_batches()
     with (

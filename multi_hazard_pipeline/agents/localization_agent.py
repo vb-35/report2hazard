@@ -57,7 +57,7 @@ boundary_confidence, parts, and data_requests. Use 0 parts for unresolved and 1-
 segment.evidence lists report passages already linked to this segment (exact quotes, page IDs): read them first; they
 say where, how far and how large. The evidence_pages give the surrounding text.
 Parts may be points, lines or polygons. Choose a method from the menu and fill its args; set unused
-args to null. Point tokens: mouth, source, hm:<value>, confluence:S#, a candidate id (e.g. B3, P2, K1),
+args to null. Point tokens: mouth, source, hm:<value> (1 hm = 100 m, e.g. 450 m = hm:4.5, never hm:45 or hm:450), confluence:S#, a candidate id (e.g. B3, P2, K1),
 building:<fid>, xy:<x>,<y>.
 
 Rules:
@@ -315,7 +315,93 @@ def elevation_misreads(part: dict) -> list[str]:
                        "min_elev_m/max_elev_m, never to stations, distances or lengths")
     return out
 
-POINT_TOKEN_HELP = ("mouth | source (of the stream the reach runs along; main stream by default) | hm:<value> (main stream only) | "
+
+_METRE_DISTANCE_RE = re.compile(
+    r"(?<!\w)(\d{1,2}[.']\d{3}|\d+(?:[.,]\d+)?)\s*"
+    r"(?:m(?![a-zA-ZäöüÄÖÜß²³0-9/])(?!\s*(?:ü\.?|a\.?\s*s\.?\s*l|s\.?\s*l\.?\s*m))|"
+    r"Meter[ns]?\b|metres?\b|meters?\b|metri\b|mètres?\b)",
+    re.I,
+)
+_KM_DISTANCE_RE = re.compile(
+    r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(?:km(?![a-zA-Z0-9²³])|Kilometer[ns]?\b|kilometres?\b|kilometers?\b)",
+    re.I,
+)
+_HM_CITED_RE = re.compile(
+    r"\bhm\s*0*(\d+(?:[.,]\d+)?)(?:\s*(?:bis|und|to|and|[-–—/])\s*(?:hm\s*)?0*(\d+(?:[.,]\d+)?))?",
+    re.I,
+)
+
+
+def _parse_report_number(raw: str) -> float | None:
+    s = raw.strip()
+    if re.fullmatch(r"\d{1,2}[.']\d{3}", s):
+        s = re.sub(r"[.']", "", s)
+    else:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _quoted_metre_distances(text: str) -> set[float]:
+    """Non-elevation lengths/distances in metres (>= 100 m) stated in quote text (including km converted to m)."""
+    elev_spans = [(max(0, m.start() - 60), m.end() + 30) for m in ELEVATION_WORDING.finditer(text)]
+    values: set[float] = set()
+    for match in _METRE_DISTANCE_RE.finditer(text):
+        if any(lo <= match.start() <= hi for lo, hi in elev_spans):
+            continue
+        val = _parse_report_number(match.group(1))
+        if val is not None and 100.0 <= val <= 100_000.0:
+            values.add(val)
+    for match in _KM_DISTANCE_RE.finditer(text):
+        val = _parse_report_number(match.group(1))
+        if val is not None:
+            metres = val * 1000.0
+            if 100.0 <= metres <= 100_000.0:
+                values.add(metres)
+    return values
+
+
+def _hm_cited_in_text(hm: float, text: str) -> bool:
+    """True when `text` explicitly cites `hm` as a hectometre station (standalone or range endpoint)."""
+    for match in _HM_CITED_RE.finditer(text):
+        for grp in match.groups():
+            if grp is None:
+                continue
+            val = _parse_report_number(grp)
+            if val is not None and abs(val - hm) <= 1e-3:
+                return True
+    return False
+
+
+def hm_unit_misreads(part: dict, extra_text: str = "") -> list[str]:
+    """Detect hm:<value> tokens that misconvert a quoted metre/km distance by 10x (m/10) or 100x (raw m as hm)."""
+    quote_text = " ".join(q.get("text", "") for q in part.get("quotes", []))
+    distances = _quoted_metre_distances(quote_text)
+    if not distances:
+        return []
+    cite_text = f"{quote_text} {extra_text}" if extra_text else quote_text
+    args = part.get("args") or part.get("method_args") or {}
+    out: list[str] = []
+    for key, value in args.items():
+        hm = _hm(value)
+        if hm is None or hm <= 0:
+            continue
+        if _hm_cited_in_text(hm, cite_text):
+            continue
+        for dist_m in sorted(distances):
+            if abs(hm - dist_m / 10.0) <= 0.01 * (dist_m / 10.0) or abs(hm - dist_m) <= 0.01 * dist_m:
+                out.append(
+                    f"args.{key}={value} ({hm * 100:g} m) appears to misconvert {dist_m:g} m from the quotes: "
+                    f"1 hm = 100 m, so {dist_m:g} m is hm:{dist_m / 100:g}, not hm:{hm:g}"
+                )
+                break
+    return out
+
+
+POINT_TOKEN_HELP = ("mouth | source (of the stream the reach runs along; main stream by default) | "
+                    "hm:<value> (main stream only; 1 hm = 100 m, e.g. 450 m = hm:4.5) | "
                     "confluence:S# | <candidate id> | building:<fid> | xy:<x>,<y>")
 
 
@@ -1088,7 +1174,8 @@ class Localizer:
                     if any(str(value).strip().startswith("xy:") for value in part.get("args", {}).values()):
                         errs.append(f"part {k + 1}: model-supplied coordinates are not verified inputs; select a candidate or request data")
                         continue
-                    misreads = elevation_misreads(part)
+                    evidence_text = " ".join(p.get("text", "") for p in payload["evidence_pages"])
+                    misreads = elevation_misreads(part) + hm_unit_misreads(part, evidence_text)
                     if misreads:
                         errs.append(f"part {k + 1}: " + "; ".join(misreads))
                         continue
@@ -1328,6 +1415,9 @@ class Localizer:
                 area = float("nan")
             if target and area == area and not 0.67 <= area / target <= 1.5:
                 out.append(f"{pid}: mapped area {area:.2f} ha differs from the report area {target} ha by more than 50%")
+            pages_text = " ".join(p.get("text", "") for p in (getattr(self, "facts", None) or {}).get("pages", []) if isinstance(p, dict))
+            for msg in hm_unit_misreads(part, pages_text):
+                out.append(f"{pid}: {msg}")
             for value in (part.get("method_args") or {}).values():
                 if isinstance(value, str) and value.startswith("hm:") and length:
                     try:

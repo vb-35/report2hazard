@@ -134,12 +134,63 @@ def _group_pdf_words_into_lines(words: list[dict[str, Any]]) -> list[list[dict[s
     return lines
 
 
+_CAPTION_START_RE = re.compile(
+    r"^(?:Abb(?:ildung)?\.?|Fig(?:ure|\.)?|Foto|Photo|Bild|Karte|Map|Tab(?:elle|le|\.)?)\s*\d+",
+    re.I,
+)
+
+
+def _median_intra_side_gap(band_lines: list[list[dict[str, Any]]], split_x: float) -> float:
+    """Return the median inter-word gap within the left/right halves of `band_lines`."""
+    gaps: list[float] = []
+    for line in band_lines:
+        for side in (
+            [w for w in line if float(w["x1"]) <= split_x],
+            [w for w in line if float(w["x0"]) >= split_x],
+        ):
+            for a, b in zip(side, side[1:]):
+                gap = float(b["x0"]) - float(a["x1"])
+                if gap > 0:
+                    gaps.append(gap)
+    if not gaps:
+        return 3.5
+    gaps.sort()
+    mid = len(gaps) // 2
+    return gaps[mid] if len(gaps) % 2 else (gaps[mid - 1] + gaps[mid]) / 2.0
+
+
+def _mean_split_gap(band_lines: list[list[dict[str, Any]]], split_x: float) -> float:
+    """Average horizontal gap across `split_x` on lines that have words on both sides."""
+    gaps: list[float] = []
+    for line in band_lines:
+        left = [w for w in line if float(w["x1"]) <= split_x]
+        right = [w for w in line if float(w["x0"]) >= split_x]
+        if left and right:
+            gaps.append(float(right[0]["x0"]) - float(left[-1]["x1"]))
+    return sum(gaps) / len(gaps) if gaps else 0.0
+
+
+def _is_caption_pair(
+    left_lines: list[list[dict[str, Any]]],
+    right_lines: list[list[dict[str, Any]]],
+) -> bool:
+    """True when both sides begin with a figure/photo/table caption prefix (e.g. 'Abbildung 14:' / 'Abbildung 15:')."""
+    if not left_lines or not right_lines:
+        return False
+    left_head = " ".join(w["text"] for w in left_lines[0][:3])
+    right_head = " ".join(w["text"] for w in right_lines[0][:3])
+    return bool(_CAPTION_START_RE.match(left_head) and _CAPTION_START_RE.match(right_head))
+
+
 def _find_band_gutter(
     band_lines: list[list[dict[str, Any]]],
     page_width: float,
+    *,
+    allow_narrow: bool = True,
 ) -> tuple[float, float] | None:
     """Return the widest vertical empty gutter (x0, x1) near the middle of the page, if any."""
     min_gutter = max(14.0, 0.025 * page_width)
+    narrow_gutter = max(8.0, 0.014 * page_width)
     intervals = sorted((float(word["x0"]), float(word["x1"])) for line in band_lines for word in line)
     if len(intervals) < 2:
         return None
@@ -155,9 +206,16 @@ def _find_band_gutter(
         gx0, gx1 = left[1], right[0]
         width = gx1 - gx0
         center = (gx0 + gx1) / 2.0
-        if width >= min_gutter and 0.30 * page_width <= center <= 0.70 * page_width and width > best_width:
+        if not (0.30 * page_width <= center <= 0.70 * page_width) or width <= best_width:
+            continue
+        if width >= min_gutter:
             best = (gx0, gx1)
             best_width = width
+        elif allow_narrow and width >= narrow_gutter:
+            median_gap = _median_intra_side_gap(band_lines, center)
+            if width >= 2.2 * median_gap:
+                best = (gx0, gx1)
+                best_width = width
     return best
 
 
@@ -275,15 +333,33 @@ def _extract_pdf_page_text(page: Any) -> str:
             end_index += 1
 
         split_x = (gutter[0] + gutter[1]) / 2.0
+        gutter_width = gutter[1] - gutter[0]
         left_lines = [words for line in band if (words := [w for w in line if float(w["x1"]) <= split_x])]
         right_lines = [words for line in band if (words := [w for w in line if float(w["x0"]) >= split_x])]
+        caption_pair = _is_caption_pair(left_lines, right_lines)
+        gutter_ok = gutter_width >= min_gutter or (
+            gutter_width >= 2.2 * _median_intra_side_gap(band, split_x)
+            and (caption_pair or _mean_split_gap(band, split_x) >= max(24.0, 0.04 * page_width))
+        )
         is_prose_columns = (
-            len(left_lines) >= 2
-            and len(right_lines) >= 2
-            and sum(len(line) for line in left_lines) >= 4
-            and sum(len(line) for line in right_lines) >= 4
-            and max(len(line) for line in left_lines) >= 3
-            and max(len(line) for line in right_lines) >= 3
+            gutter_ok
+            and (
+                (
+                    len(left_lines) >= 2
+                    and len(right_lines) >= 2
+                    and sum(len(line) for line in left_lines) >= 4
+                    and sum(len(line) for line in right_lines) >= 4
+                    and max(len(line) for line in left_lines) >= 3
+                    and max(len(line) for line in right_lines) >= 3
+                )
+                or (
+                    caption_pair
+                    and len(left_lines) >= 1
+                    and len(right_lines) >= 1
+                    and sum(len(line) for line in left_lines) >= 2
+                    and sum(len(line) for line in right_lines) >= 2
+                )
+            )
             and not _has_tabular_subcolumns(left_lines, min_gutter)
             and not _has_tabular_subcolumns(right_lines, min_gutter)
             and not overlaps_table(band)

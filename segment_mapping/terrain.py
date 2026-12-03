@@ -125,6 +125,8 @@ class ChannelHeightModel:
             if ln.is_empty:
                 continue
             for part in getattr(ln, "geoms", [ln]):
+                if getattr(part, "geom_type", "") != "LineString" or part.length <= 0:
+                    continue
                 d = np.r_[np.arange(0, part.length, step), part.length]
                 lp = [part.interpolate(float(v)) for v in d]
                 z = np.array([dem.window_min(p.x, p.y, bed_window_m) for p in lp])
