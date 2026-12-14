@@ -12,7 +12,7 @@ from segment_mapping.build import build
 from segment_mapping.deliver import ZIP_FILES, deliver, validate
 from segment_mapping.geom import Chainage, Evaluator
 from segment_mapping.georef import Georef, eval_color_rule
-from segment_mapping.report import resolve_quote
+from segment_mapping.report import closest_passage, resolve_quote
 from segment_mapping.runctx import Run, parse_segment_table, write_json
 
 CRS = "EPSG:31254"
@@ -176,9 +176,14 @@ class TolerantQuoteTests(TestCase):
         # Two side-by-side figure captions interleaved by the PDF text layer.
         "Fotodokumentation\nAbbildung 67: Geschiebeablagerungsbecken der Bogensperre mit ca.\n"
         "Abbildung 68: Ausfluss aus 7.000 m³ teilverfüllt (Quelle: WLV) Sperrenöffnung während des Ereignisses\n",
-        # A suspended hyphen lost in the text layer, and a typo in the report.
+        # A suspended hyphen lost in the text layer, a typo, and polarity/spatial/table cases.
         "Tiefenund Seitenerosion entlang des gesamten Grabenlaufes bis auf den anstehenden Fels.\n"
-        "Durch die Fluten wurde ein Nebengbäude des Sägewerkes bei hm 12 weggerissen.\n",
+        "Durch die Fluten wurde ein Nebengbäude des Sägewerkes bei hm 12 weggerissen.\n"
+        "The bridge at hm 12.5 was not damaged by the debris flow during the event on 7 June 2015 in the upper reach.\n"
+        "Die Brücke am linken Ufer oberhalb der Mündung blieb trotz starker Erosion im Gerinne unbeschädigt.\n"
+        "Eine Beschädigung der Landesstraße im Bereich des Talbodens trat nicht.\n"
+        "Entlang des Bachlaufes wurde der Hangfuß unterschnitten und destabilisiert.\n"
+        "3 Schluchtstrecke hm 5 hm 11 470 -14.758 3.805 -10.953\n",
     ]
 
     def setUp(self):
@@ -203,16 +208,37 @@ class TolerantQuoteTests(TestCase):
         self.assertTrue(q["verified"], q)
         self.assertEqual((q["match"], q["text"]), ("loose", "Tiefenund Seitenerosion entlang des gesamten Grabenlaufes"))
 
-    def test_corrected_typo_returns_the_report_wording(self):
-        q = resolve_quote(self.run, {"text": "Durch die Fluten wurde ein Nebengebäude des Sägewerkes bei hm 12 weggerissen."})
-        self.assertTrue(q["verified"], q)
-        self.assertEqual(q["match"], "approximate")
-        self.assertIn("Nebengbäude", q["text"])
+    def test_corrected_typo_is_rejected_with_closest_passage_hint(self):
+        text = "Durch die Fluten wurde ein Nebengebäude des Sägewerkes bei hm 12 weggerissen."
+        q = resolve_quote(self.run, {"text": text})
+        self.assertFalse(q["verified"], q)
+        hint = closest_passage(self.run, text)
+        self.assertIsNotNone(hint)
+        self.assertEqual(hint["pdf_page"], 2)
+        self.assertIn("Nebengbäude", hint["text"])
 
     def test_changed_numbers_or_words_are_not_accepted(self):
         for text in ("Durch die Fluten wurde ein Nebengbäude des Sägewerkes bei hm 13 weggerissen.",
                      "Abbildung 67: Geschiebeablagerungsbecken der Bogensperre mit ca. 9.000 m³ teilverfüllt",
                      "Durch das Hochwasser wurde ein Wohnhaus des Ortes bei hm 12 zerstört."):
+            self.assertFalse(resolve_quote(self.run, {"text": text})["verified"], text)
+
+    def test_negations_direction_flips_and_word_substitutions_are_rejected(self):
+        for text in (
+            # Dropped or inserted negation (must not pass via Tier 1, Tier 2 fragments, or removed Tier 3)
+            "The bridge at hm 12.5 was damaged by the debris flow during the event on 7 June 2015 in the upper reach.",
+            "Durch die Fluten wurde ein Nebengbäude des Sägewerkes bei hm 12 nicht weggerissen.",
+            "Eine Beschädigung der Landesstraße im Bereich des Talbodens trat.",
+            # Dropped morphological negation prefix ("un-")
+            "Die Brücke am linken Ufer oberhalb der Mündung blieb trotz starker Erosion im Gerinne beschädigt.",
+            # Spatial direction flips
+            "Die Brücke am rechten Ufer oberhalb der Mündung blieb trotz starker Erosion im Gerinne unbeschädigt.",
+            "Die Brücke am linken Ufer unterhalb der Mündung blieb trotz starker Erosion im Gerinne unbeschädigt.",
+            # Subtle 1-char real-word swaps and hallucinated hm prefix on table row number
+            "Die Brücke am linken Ufer oberhalb der Mündung blieb trotz starker Erosion im Geringe unbeschädigt.",
+            "Entlang des Bachlaufes wurde der Hangfuß unterschritten und destabilisiert.",
+            "hm 3 Schluchtstrecke hm 5 hm 11 470 -14.758 3.805 -10.953",
+        ):
             self.assertFalse(resolve_quote(self.run, {"text": text})["verified"], text)
 
 

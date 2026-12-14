@@ -392,14 +392,25 @@ def resolve_quote(run: Run, q: dict | str) -> dict:
 
 
 # Tolerant quote matching. A quotation that is not a contiguous copy of the text layer is still accepted when it is
-# the report's wording up to layout and copying noise; the returned text is then the report's wording, never the
-# model's, and "match" records how it was found.
+# the report's wording up to layout noise (hyphens, punctuation, interleaved captions/columns); the returned text is
+# always the report's wording, never the model's, and "match" records how it was found. Approximate similarity matching
+# is intentionally not auto-accepted here (it can mask dropped negations or altered words); unmatched quotations fail
+# verification and use `closest_passage` only as repair feedback.
 _LOOSE_SKIP = '"-'  # quote marks and every hyphen: "Tiefen- und" is "Tiefenund" in many text layers
 _ELLIPSIS = re.compile(r"…|(?<!\.)\.\.\.(?!\.)")
+_NEGATION_TOKEN = re.compile(
+    r"\b(?:not|no|never|without|nicht|kein\w*|ohne|pas|non|jamais|aucun\w*|senza)\b",
+    re.I,
+)
+_TRAILING_NEGATION = re.compile(
+    r"^\s+(?:not|no|never|nicht|kein\w*|ohne|pas|non|senza)\b\s*(?:[.,;!?]|$)",
+    re.I,
+)
 FRAGMENT_MIN_CHARS = 12  # each piece of an interleaved quotation (compact characters)
 FRAGMENT_MAX_PARTS = 4
+FRAGMENT_MIN_GAP = 6  # compact chars; blocks skipping short dropped words like "not"/"nicht"
 FRAGMENT_MAX_GAP = 400  # compact characters of other text allowed between two pieces
-APPROXIMATE_MIN_RATIO = 0.95
+FRAGMENT_NEGATION_GAP_LIMIT = 40  # compact chars; short gaps containing negation words are rejected
 TOLERANT_MIN_CHARS = 30  # shorter quotations must match exactly
 
 
@@ -417,13 +428,37 @@ def _loose_needle(text: str) -> str:
     return re.sub(r"[\s" + re.escape(_LOOSE_SKIP) + r"]+", "", text)
 
 
-def _numbers(text: str) -> list[str]:
-    return sorted(re.findall(r"\d+", text))
+def _loose_match_safe(view: _Compact, start: int, end: int) -> bool:
+    """Reject prefix matches where the very next report token is a clause/sentence-final negation."""
+    raw_end = view.pos[end - 1] + 1
+    return not _TRAILING_NEGATION.match(view.norm[raw_end:])
 
 
-def _fragments(s: str, needle: str) -> list[tuple[int, int]] | None:
-    """In-order pieces of `needle` in `s` with short gaps between them (text of two figure captions or two columns
-    interleaved by the PDF text layer). Each piece is at least FRAGMENT_MIN_CHARS long."""
+def _fragment_gaps_safe(view: _Compact, spans: list[tuple[int, int]]) -> bool:
+    """Ensure fragment gaps sit on word boundaries, are wide enough to be layout interleaving (not a dropped
+    short word), and do not silently skip intervening negation wording."""
+    norm = view.norm
+    for (_, b1), (a2, _) in zip(spans, spans[1:]):
+        compact_gap = a2 - b1
+        if compact_gap < FRAGMENT_MIN_GAP:
+            return False
+        raw_end = view.pos[b1 - 1]
+        raw_next = view.pos[a2]
+        # Reject mid-word splits on either side of the gap (e.g. "un|beschädigt" or "Bod|nbaches").
+        if raw_end + 1 < len(norm) and norm[raw_end].isalnum() and norm[raw_end + 1].isalnum():
+            return False
+        if raw_next > 0 and norm[raw_next - 1].isalnum() and norm[raw_next].isalnum():
+            return False
+        gap_text = norm[raw_end + 1 : raw_next]
+        if compact_gap <= FRAGMENT_NEGATION_GAP_LIMIT and _NEGATION_TOKEN.search(gap_text):
+            return False
+    return True
+
+
+def _fragments(view: _Compact, needle: str) -> list[tuple[int, int]] | None:
+    """In-order pieces of `needle` in `view.s` with layout gaps between them (text of two figure captions or two
+    columns interleaved by the PDF text layer). Each piece is at least FRAGMENT_MIN_CHARS long."""
+    s = view.s
     k = FRAGMENT_MIN_CHARS
     if len(needle) < 2 * k:
         return None
@@ -438,19 +473,20 @@ def _fragments(s: str, needle: str) -> list[tuple[int, int]] | None:
         while i < len(needle) and len(spans) < FRAGMENT_MAX_PARTS:
             rest = len(needle) - i
             low = min(k, rest)
-            if s.find(needle[i:i + low], pos, pos + FRAGMENT_MAX_GAP + low) < 0:
+            search_lo = pos + FRAGMENT_MIN_GAP
+            if s.find(needle[i:i + low], search_lo, pos + FRAGMENT_MAX_GAP + low) < 0:
                 break
             high = rest
             while low < high:  # longest piece starting within the allowed gap
                 mid = (low + high + 1) // 2
-                if s.find(needle[i:i + mid], pos, pos + FRAGMENT_MAX_GAP + mid) >= 0:
+                if s.find(needle[i:i + mid], search_lo, pos + FRAGMENT_MAX_GAP + mid) >= 0:
                     low = mid
                 else:
                     high = mid - 1
-            a = s.find(needle[i:i + low], pos, pos + FRAGMENT_MAX_GAP + low)
+            a = s.find(needle[i:i + low], search_lo, pos + FRAGMENT_MAX_GAP + low)
             spans.append((a, a + low))
             i, pos = i + low, a + low
-        if i == len(needle):
+        if i == len(needle) and len(spans) >= 2 and _fragment_gaps_safe(view, spans) and _loose_match_safe(view, spans[0][0], spans[-1][1]):
             return spans
         start = s.find(needle[:k], start + 1)
     return None
@@ -470,8 +506,10 @@ def _tolerant_match(run: Run, text: str, want: int | None) -> dict | None:
     # 1. Contiguous once hyphens, ellipses and final punctuation are ignored.
     for p, view in order:
         a = view.s.find(needle)
-        if a >= 0:
-            return found(p, view.slice(a, a + len(needle)), "loose")
+        while a >= 0:
+            if _loose_match_safe(view, a, a + len(needle)):
+                return found(p, view.slice(a, a + len(needle)), "loose")
+            a = view.s.find(needle, a + 1)
     # ... also across a page break, without running headers/footers and page-number lines.
     pages = _page_views(run)
     for (p1, _, s1, _a), (p2, _, s2, _b) in zip(pages, pages[1:]):
@@ -480,21 +518,16 @@ def _tolerant_match(run: Run, text: str, want: int | None) -> dict | None:
         tail = re.sub(r"\s*\b(?:Seite|Page|Pagina|S\.)\s*\d{1,4}\s*$", "", s1, flags=re.I)
         joined = _Compact(_soft_clean(tail + " " + s2), skip=_LOOSE_SKIP)
         a = joined.s.find(needle)
-        if a >= 0:
-            return found(p1, joined.slice(a, a + len(needle)), "loose", pdf_page_end=p2["pdf_page"],
-                         printed_page_end=p2["printed_page"])
+        while a >= 0:
+            if _loose_match_safe(joined, a, a + len(needle)):
+                return found(p1, joined.slice(a, a + len(needle)), "loose", pdf_page_end=p2["pdf_page"],
+                             printed_page_end=p2["printed_page"])
+            a = joined.s.find(needle, a + 1)
     # 2. Interleaved pieces on one page (side-by-side captions, columns, a date stamp inside a sentence).
     for p, view in order:
-        spans = _fragments(view.s, needle)
+        spans = _fragments(view, needle)
         if spans:
             return found(p, " … ".join(view.slice(a, b) for a, b in spans), "fragments", fragments=len(spans))
-    # 3. Near-identical wording (a typo the model silently corrected, one changed word), with identical numbers.
-    near = closest_passage(run, text, want, min_ratio=APPROXIMATE_MIN_RATIO)
-    if near is None and want is not None:
-        near = closest_passage(run, text, None, min_ratio=APPROXIMATE_MIN_RATIO)
-    if near and _numbers(near["text"]) == _numbers(text):
-        page = next(p for p, *_ in _page_views(run) if p["pdf_page"] == near["pdf_page"])
-        return found(page, near["text"], "approximate", similarity=near["ratio"])
     return None
 
 
