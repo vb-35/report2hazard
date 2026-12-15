@@ -2,14 +2,17 @@
 #
 # Provenance: Extracted verbatim from the eight independent read-only `gemini-4-neon`
 # evaluation session transcripts (2026-12-15T14:51:47Z). The ONLY transformation applied
-# is replacing the local checkout prefix `/home/vbordier/report2hazard/` with `<repo>/`
-# for repository portability; every instruction, symmetric event diagnostic cue, and full
-# JSON output schema block is preserved verbatim without abbreviation.
+# is replacing the local absolute repository checkout prefix with `<repo>/` for repository
+# portability; every instruction, symmetric event diagnostic cue, and original illustrative
+# JSON output template (including the original ellipses for Arm_2 and Arm_3) is preserved
+# verbatim. A separate, expanded machine-readable JSON schema matching all eight returned
+# scoring records is appended at the end of this file.
 #
 # Note on diagnostic cues: Event-specific reminders on Seigesbach, Firschnitzbach,
 # Schnannerbach, and the three Swiss excerpts drew on failure modes recognised during
 # earlier author review; cues were strictly identical across anonymised arms (Arm_1–Arm_3)
 # within each event, preserving arm anonymity while reflecting prior corpus familiarity.
+# Schallerbach and Maierhofgraben received only the generic unit/terminology check.
 
 ================================================================================
 EVENT: Seigesbach (AT)
@@ -349,5 +352,90 @@ Return ONLY a single valid JSON object (no markdown outside the JSON block) with
     "Arm_3": { ... }
   },
   "blind_ranking": ["Arm_X", "Arm_Y", "Arm_Z"]
+}
+```
+
+================================================================================
+EXPANDED MACHINE-READABLE JSON OUTPUT SCHEMA (COMMON ACROSS ALL 8 SCORING FILES)
+================================================================================
+The eight verbatim prompts above used `"Arm_2": { ... }` and `"Arm_3": { ... }`
+as illustrative shorthand. Every returned scoring JSON file conforms to the
+valid JSON Schema below (identical arm object structure across Arm_1, Arm_2, Arm_3):
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["event", "ref_evidenced", "arms", "blind_ranking"],
+  "properties": {
+    "event": {"type": "string"},
+    "ref_evidenced": {"type": "integer", "minimum": 0},
+    "arms": {
+      "type": "object",
+      "required": ["Arm_1", "Arm_2", "Arm_3"],
+      "properties": {
+        "Arm_1": {"$ref": "#/$defs/arm_score"},
+        "Arm_2": {"$ref": "#/$defs/arm_score"},
+        "Arm_3": {"$ref": "#/$defs/arm_score"}
+      }
+    },
+    "blind_ranking": {
+      "type": "array",
+      "items": {"enum": ["Arm_1", "Arm_2", "Arm_3"]},
+      "minItems": 3,
+      "maxItems": 3
+    }
+  },
+  "$defs": {
+    "arm_score": {
+      "type": "object",
+      "required": [
+        "model_segments", "ref_mapping", "ref_covered_count",
+        "spurious_document_segments", "spurious_segment_ids",
+        "causal_links", "rule_t1_t5_compliance", "hm_km_unit_errors",
+        "notable_errors", "scores_0_to_4", "total_score_out_of_20"
+      ],
+      "properties": {
+        "model_segments": {"type": "integer", "minimum": 0},
+        "ref_mapping": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "integer"}}},
+        "ref_covered_count": {"type": "integer", "minimum": 0},
+        "spurious_document_segments": {"type": "integer", "minimum": 0},
+        "spurious_segment_ids": {"type": "array", "items": {"type": "integer"}},
+        "causal_links": {
+          "type": "object",
+          "required": ["total", "valid", "invalid_edges"],
+          "properties": {
+            "total": {"type": "integer", "minimum": 0},
+            "valid": {"type": "integer", "minimum": 0},
+            "invalid_edges": {"type": "array", "items": {"type": "string"}}
+          }
+        },
+        "rule_t1_t5_compliance": {
+          "type": "object",
+          "required": ["n_segments", "generalized_category_ok", "interaction_type_ok", "sediment_transport_phase_ok"],
+          "properties": {
+            "n_segments": {"type": "integer", "minimum": 0},
+            "generalized_category_ok": {"type": "integer", "minimum": 0},
+            "interaction_type_ok": {"type": "integer", "minimum": 0},
+            "sediment_transport_phase_ok": {"type": "integer", "minimum": 0}
+          }
+        },
+        "hm_km_unit_errors": {"type": "integer", "minimum": 0},
+        "notable_errors": {"type": "array", "items": {"type": "string"}},
+        "scores_0_to_4": {
+          "type": "object",
+          "required": ["completeness", "causality", "factual_support", "terminology_clarity", "taxonomy_rules"],
+          "properties": {
+            "completeness": {"type": "number", "minimum": 0, "maximum": 4},
+            "causality": {"type": "number", "minimum": 0, "maximum": 4},
+            "factual_support": {"type": "number", "minimum": 0, "maximum": 4},
+            "terminology_clarity": {"type": "number", "minimum": 0, "maximum": 4},
+            "taxonomy_rules": {"type": "number", "minimum": 0, "maximum": 4}
+          }
+        },
+        "total_score_out_of_20": {"type": "number", "minimum": 0, "maximum": 20}
+      }
+    }
+  }
 }
 ```

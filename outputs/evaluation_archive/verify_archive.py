@@ -135,7 +135,12 @@ def main() -> None:
         for a1, a2 in (("direct_glossary", "direct_glossary_12k"), ("pre_translate", "pre_translate"))
     ]
     assert r2(sum(rescore_diffs) / len(rescore_diffs)) == 1.16 and r2(max(rescore_diffs)) == 2.40
-    assert (int(abl_idx[("Maierhofgraben", "direct_glossary")]["causal_valid"]), int(bc_idx[("Maierhofgraben", "direct_glossary_12k")]["causal_valid"])) == (6, 11)
+    assert (
+        int(abl_idx[("Maierhofgraben", "direct_glossary")]["causal_valid"]),
+        int(abl_idx[("Maierhofgraben", "direct_glossary")]["causal_total"]),
+        int(bc_idx[("Maierhofgraben", "direct_glossary_12k")]["causal_valid"]),
+        int(bc_idx[("Maierhofgraben", "direct_glossary_12k")]["causal_total"]),
+    ) == (6, 13, 11, 13)
     print(f"[OK] Dec 14 3-event batch control completeness: 12k={bc_comp['direct_glossary_12k']:.2f} -> 6k={bc_comp['direct_glossary_6k']:.2f} vs pre_translate={bc_comp['pre_translate']:.2f}; 6 identical-output rescore MAD=1.16/20 (max 2.40)")
 
     # 3. Commit-28e0347 Co-Shuffled 3-Arm Benchmark (24 runs; All-8, AT-5, AT-4 excl. Schnannerbach, CH-3)
@@ -158,10 +163,6 @@ def main() -> None:
             "qe": sum(int(r["exact_quotes"]) for r in sub),
             "qf": sum(int(r["casefold_quotes"]) for r in sub),
             "qt": sum(int(r["total_quotes"]) for r in sub),
-            "qe_at": sum(int(r["exact_quotes"]) for r in at_s),
-            "qt_at": sum(int(r["total_quotes"]) for r in at_s),
-            "qe_ch": sum(int(r["exact_quotes"]) for r in ch_s),
-            "qt_ch": sum(int(r["total_quotes"]) for r in ch_s),
             "fb": sum(int(r["citation_fallbacks"]) for r in sub),
             "rep": sum(int(r["repairs"]) for r in sub),
             "wins": sum(1 for r in sub if int(r["blind_rank"]) == 1),
@@ -200,7 +201,16 @@ def main() -> None:
     assert (cs_at4["cv"], cs_at4["ct"], cs_at4["m20"]) == (55, 60, 18.28)
     assert (ca_at4["cv"], ca_at4["ct"], ca_at4["m20"]) == (46, 57, 17.00)
     assert r2(cs_at4["m20"] - q_at4["m20"]) == 4.70
-    print(f"[OK] Commit-28e0347 3-arm benchmark verified (All-8 + AT/CH + starts 10/23/10 + AT-excl-Schnannerbach: 13.58 -> 18.28, +4.70/20)")
+    # Uncued Austrian control events (Schallerbach & Maierhofgraben received only generic unit/terminology check)
+    b3_idx = {(r["event"], r["arm"]): r for r in b3}
+    for ev, q_exp, c_exp in [
+        ("Schallerbach", (13.6, 14, 16), (18.6, 16, 17)),
+        ("Maierhofgraben", (12.4, 6, 11), (18.3, 17, 20)),
+    ]:
+        qr, cr = b3_idx[(ev, "qwen_staged_28e0347")], b3_idx[(ev, "claude_staged_28e0347")]
+        assert (float(qr["blind_total_20"]), int(qr["causal_valid"]), int(qr["causal_total"])) == q_exp
+        assert (float(cr["blind_total_20"]), int(cr["causal_valid"]), int(cr["causal_total"])) == c_exp
+    print(f"[OK] Commit-28e0347 3-arm benchmark verified (All-8 + AT/CH + starts 10/23/10 + uncued AT controls + AT-excl-Schnannerbach: 13.58 -> 18.28, +4.70/20)")
 
     # 4. Swiss anonymized CLI-agent control
     sw = read_csv("swiss_anon_agent_control.csv")
@@ -276,7 +286,7 @@ def main() -> None:
     ny_supp = sorted(r["part_id"] for r in feats if r["mechanism_supported_in_pdf"] == "narrowed_yes" and r["audit_verdict"] == "source_supported")
     ny_err = sorted(r["part_id"] for r in feats if r["mechanism_supported_in_pdf"] == "narrowed_yes" and r["audit_verdict"] == "substantive_error")
     assert ny_supp == ["15a", "21a", "51a", "70a", "75a", "80a"], ny_supp
-    assert ny_err == ["56a", "71a"], ny_err
+    assert ny_err == ["24a", "46a", "56a", "71a", "9a"], ny_err
     assert sorted(r["part_id"] for r in ext_s) == ["10a", "47a", "5a"]
     assert (sum(1 for r in unmech if r["country"] == "AT"), sum(1 for r in unmech if r["country"] == "CH")) == (6, 5)
     gtypes = Counter("Poly" if "Polygon" in r["geometry_type"] else r["geometry_type"] for r in feats)
@@ -285,8 +295,9 @@ def main() -> None:
     assert by_pid["51a"]["audit_verdict"] == "source_supported" and by_pid["51a"]["location_confidence"] == "medium"
     assert by_pid["63a"]["audit_verdict"] == "substantive_error" and by_pid["63a"]["location_confidence"] == "high"
     assert all(r["primary_error_class"] == "overbroad_or_unsupported" for r in errs if r["country"] == "CH")
-    # Assert 80-stage abstention cross-tabulation against reference_47_eligibility_ledger.csv & 63a sensitivity
+    # Assert eligibility-mechanism consistency: zero ineligible rows carry raw mechanism_supported_in_pdf == 'yes'
     ref_map = {r["seg_id"]: r["evidenced_in_pdf"] for r in ref}
+    assert not [r["part_id"] for r in feats if ref_map[r["seg_id"]] == "no" and r["mechanism_supported_in_pdf"] == "yes"]
     xtab = Counter((ref_map[sid], verd) for (_, sid), verd in seg_v.items())
     assert dict(xtab) == {
         ("yes", "source_supported"): 27, ("yes", "substantive_error"): 20,
@@ -346,8 +357,15 @@ def main() -> None:
     assert sum(int(r["feat_hypotheses"]) for r in sev) == 29
     assert (sum(int(r["bnd_unknown"]) for r in sev), sum(int(r["bnd_low"]) for r in sev), sum(int(r["bnd_medium"]) for r in sev), sum(int(r["bnd_high"]) for r in sev)) == (55, 8, 1, 0)
     assert (sum(int(r["auto_review_flags"]) for r in sev if r["country"] == "AT"), sum(int(r["auto_review_flags"]) for r in sev if r["country"] == "CH")) == (11, 0)
-    assert abs(sum(float(r["wall_minutes"]) for r in sev) - 270.89) < 0.05
-    print("[OK] Spatial audit & Table 2 segment/feature/boundary rows reconstructed (flags & runtimes via spatial_event_summary.csv): 33/67 (49.3%) supported (63a sens. 34/67), 16/16 abstention precision (16/33 recall, 5/6 narrowed_yes rescue), 11 AT / 0 CH flags, 270.89 min")
+    # Assert individual per-event flags and timestamp-derived runtimes (from Oct 20 results_summary.json)
+    exp_ev_meta = {
+        "Seigesbach": (1, 34.82), "Schallerbach": (5, 55.48), "Schnannerbach": (1, 28.67),
+        "Firschnitzbach": (2, 56.76), "Maierhofgraben": (2, 39.80),
+        "Glyssibach": (0, 15.08), "Rotlauibach": (0, 26.80), "Trachtbach": (0, 13.48),
+    }
+    assert {r["event"]: (int(r["auto_review_flags"]), float(r["wall_minutes"])) for r in sev} == exp_ev_meta
+    assert r2(sum(float(r["wall_minutes"]) for r in sev)) == 270.89
+    print("[OK] Spatial audit & all 8 Table 2 rows verified (segment/feature/boundary reconstructed; per-event flags & timestamp-derived runtimes asserted): 33/67 (49.3%) supported (63a sens. 34/67), 0 ineligible raw-'yes', 16/16 abstention precision (16/33 recall), 11 AT / 0 CH flags, 270.89 min")
 
     # 7. Oct 15 -> Oct 20 24-issue tracker (incl. AT/CH splits)
     tr = read_csv("oct15_to_oct20_24_issues_tracker.csv")
