@@ -141,7 +141,28 @@ def main() -> None:
         int(bc_idx[("Maierhofgraben", "direct_glossary_12k")]["causal_valid"]),
         int(bc_idx[("Maierhofgraben", "direct_glossary_12k")]["causal_total"]),
     ) == (6, 13, 11, 13)
-    print(f"[OK] Dec 14 3-event batch control completeness: 12k={bc_comp['direct_glossary_12k']:.2f} -> 6k={bc_comp['direct_glossary_6k']:.2f} vs pre_translate={bc_comp['pre_translate']:.2f}; 6 identical-output rescore MAD=1.16/20 (max 2.40)")
+    # Assert combined 3-event rescoring shift on the 7 passing direct_glossary runs: 20/80 -> 18/80
+    ev_link_shifts = {
+        ev: (
+            int(abl_idx[(ev, "direct_glossary")]["causal_valid"]),
+            int(bc_idx[(ev, "direct_glossary_12k")]["causal_valid"]),
+            int(abl_idx[(ev, "direct_glossary")]["causal_total"]),
+        )
+        for ev in ("Schnannerbach", "Maierhofgraben", "Schallerbach")
+    }
+    assert ev_link_shifts == {
+        "Schnannerbach": (7, 5, 8),
+        "Maierhofgraben": (6, 11, 13),
+        "Schallerbach": (11, 10, 13),
+    }, ev_link_shifts
+    rescored_unsupp = sum(
+        (int(bc_idx[(r["event"], "direct_glossary_12k")]["causal_total"]) - int(bc_idx[(r["event"], "direct_glossary_12k")]["causal_valid"]))
+        if r["event"] in ev_link_shifts
+        else (int(r["causal_total"]) - int(r["causal_valid"]))
+        for r in dg_pass
+    )
+    assert rescored_unsupp == 18, rescored_unsupp
+    print(f"[OK] Dec 14 3-event batch control completeness: 12k={bc_comp['direct_glossary_12k']:.2f} -> 6k={bc_comp['direct_glossary_6k']:.2f} vs pre_translate={bc_comp['pre_translate']:.2f}; 6 identical-output rescore MAD=1.16/20 (max 2.40); combined passing-run unsupported links 20/80 -> 18/80")
 
     # 3. Commit-28e0347 Co-Shuffled 3-Arm Benchmark (24 runs; All-8, AT-5, AT-4 excl. Schnannerbach, CH-3)
     b3 = read_csv("benchmark_28e0347_3arm_blind_ledger.csv")
