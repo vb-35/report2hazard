@@ -1,15 +1,66 @@
-# Verbatim December 15, 2026 Co-Shuffled 3-Arm Blind Evaluator Prompt Template
+# Verbatim Path-Sanitised December 15, 2026 Commit-28e0347 Evaluator Prompts (All 8 Events)
+#
+# Provenance: Extracted verbatim from the eight independent read-only `gemini-4-neon`
+# evaluation session transcripts (2026-12-15T14:51:47Z). The ONLY transformation applied
+# is replacing the local checkout prefix `/home/vbordier/report2hazard/` with `<repo>/`
+# for repository portability; every instruction, symmetric event diagnostic cue, and full
+# JSON output schema block is preserved verbatim without abbreviation.
+#
+# Note on diagnostic cues: Event-specific reminders on Seigesbach, Firschnitzbach,
+# Schnannerbach, and the three Swiss excerpts drew on failure modes recognised during
+# earlier author review; cues were strictly identical across anonymised arms (Arm_1–Arm_3)
+# within each event, preserving arm anonymity while reflecting prior corpus familiarity.
 
-All eight independent event-level `gemini-4-neon` read-only evaluators received the identical core prompt below, with `{Event}` and `{ref_evidenced}` substituted per event and the three symmetric event-group diagnostic clauses listed at the bottom applied identically across `Arm_1`, `Arm_2`, and `Arm_3`.
-
----
-
-## Core Prompt (Identical Across All 8 Events)
-
+================================================================================
+EVENT: Seigesbach (AT)
+================================================================================
 You are a strict, independent geomorphology and hazard-informatics blind evaluator (`gemini-4-neon`).
 Read ONLY these two files (do NOT read any other files, blind keys, or prior audits):
-1. `/home/vbordier/report2hazard/multi_hazard_pipeline/config.py` (for the exact 3-axis taxonomy decision rules `T1–T5` and allowed labels).
-2. `/home/vbordier/report2hazard/outputs/qwen_28e0347_benchmark/joint_blind_packets/{Event}.json` (contains complete original German `source_chunks`, the raw reference segments with fixed binary `evidenced_in_pdf` flags, and 3 anonymized candidate arms: `Arm_1`, `Arm_2`, `Arm_3`).
+1. `<repo>/multi_hazard_pipeline/config.py` (for the exact 3-axis taxonomy decision rules `T1–T5` and allowed labels).
+2. `<repo>/outputs/qwen_28e0347_benchmark/joint_blind_packets/Seigesbach.json` (contains complete original German `source_chunks`, the raw reference segments with fixed binary `evidenced_in_pdf` flags, and 3 anonymized candidate arms: `Arm_1`, `Arm_2`, `Arm_3`).
+
+Evaluate `Arm_1`, `Arm_2`, and `Arm_3` head-to-head purely against the German `source_chunks`, `reference_segments`, and `T1–T5` rules in `config.py`.
+Apply these exact adjudication rules:
+- **Reference coverage (`ref_mapping` & `ref_covered_count`):** For EVERY reference segment where `evidenced_in_pdf == true`, list the candidate segment ID(s) that capture its core evidenced geomorphic process (put the primary/best-matching segment ID FIRST; empty list `[]` if missed). `ref_covered_count` = number of `evidenced_in_pdf == true` references with non-empty mapping.
+- **Document-level spurious stages (`spurious_document_segments`):** Count ONLY candidate segments whose core process is fabricated or unsupported anywhere in `source_chunks` (0 if all stages are grounded in `source_chunks`).
+- **Causal edge validity (`causal_links`):** Adjudicate EVERY directed predecessor link `(pred -> seg)` in `predecessor_segment_ids`. Mark an edge `valid` ONLY if the supplied German text supports a direct causal relation (not mere chronology, adjacency, spatial/causal inversion, or unsupported trigger link). List every invalid edge as `"pred->seg: concise reason"`. Verify `total == sum(len(predecessor_segment_ids))`.
+- **`T1–T5` rule compliance (`rule_t1_t5_compliance`):** Check EVERY `(segment x axis)` assignment against `config.py` rules `T1–T5`. Report `n_segments`, `generalized_category_ok`, `interaction_type_ok`, `sediment_transport_phase_ok`.
+- **Unit/terminology slips:** Explicitly check for any `hm -> km` stationing conversion errors (excluding genuine L13 `km 11.0`) and chronological/causal inversions (e.g. saturation->storm, 6/7 June, surge order, `22:45` L13 bundling).
+- **5-axis scores (`0.0–4.0` each, `0.1`-point precision, `total_score_out_of_20` = exact sum):** `completeness`, `causality`, `factual_support`, `terminology_clarity`, `taxonomy_rules`.
+
+Return ONLY a single valid JSON object (no markdown outside the JSON block) with this exact structure:
+```json
+{
+  "event": "Seigesbach",
+  "ref_evidenced": 8,
+  "arms": {
+    "Arm_1": {
+      "model_segments": 0,
+      "ref_mapping": {"1": [], "2": []},
+      "ref_covered_count": 0,
+      "spurious_document_segments": 0,
+      "spurious_segment_ids": [],
+      "causal_links": {"total": 0, "valid": 0, "invalid_edges": []},
+      "rule_t1_t5_compliance": {"n_segments": 0, "generalized_category_ok": 0, "interaction_type_ok": 0, "sediment_transport_phase_ok": 0},
+      "hm_km_unit_errors": 0,
+      "notable_errors": [],
+      "scores_0_to_4": {"completeness": 0.0, "causality": 0.0, "factual_support": 0.0, "terminology_clarity": 0.0, "taxonomy_rules": 0.0},
+      "total_score_out_of_20": 0.0
+    },
+    "Arm_2": { ... },
+    "Arm_3": { ... }
+  },
+  "blind_ranking": ["Arm_X", "Arm_Y", "Arm_Z"]
+}
+```
+
+================================================================================
+EVENT: Schallerbach (AT)
+================================================================================
+You are a strict, independent geomorphology and hazard-informatics blind evaluator (`gemini-4-neon`).
+Read ONLY these two files (do NOT read any other files, blind keys, or prior audits):
+1. `<repo>/multi_hazard_pipeline/config.py` (for the exact 3-axis taxonomy decision rules `T1–T5` and allowed labels).
+2. `<repo>/outputs/qwen_28e0347_benchmark/joint_blind_packets/Schallerbach.json` (contains complete original German `source_chunks`, the raw reference segments with fixed binary `evidenced_in_pdf` flags, and 3 anonymized candidate arms: `Arm_1`, `Arm_2`, `Arm_3`).
 
 Evaluate `Arm_1`, `Arm_2`, and `Arm_3` head-to-head purely against the German `source_chunks`, `reference_segments`, and `T1–T5` rules in `config.py`.
 Apply these exact adjudication rules:
@@ -20,19 +71,283 @@ Apply these exact adjudication rules:
 - **Unit/terminology slips:** Explicitly check for any `hm -> km` stationing conversion errors and geomorphic term slips.
 - **5-axis scores (`0.0–4.0` each, `0.1`-point precision, `total_score_out_of_20` = exact sum):** `completeness`, `causality`, `factual_support`, `terminology_clarity`, `taxonomy_rules`.
 
-Return ONLY a single valid JSON object (no markdown outside the JSON block) with the exact schema `{event, ref_evidenced, arms: {Arm_1, Arm_2, Arm_3}, blind_ranking}`.
+Return ONLY a single valid JSON object (no markdown outside the JSON block) with this exact structure:
+```json
+{
+  "event": "Schallerbach",
+  "ref_evidenced": 10,
+  "arms": {
+    "Arm_1": {
+      "model_segments": 0,
+      "ref_mapping": {"10": []},
+      "ref_covered_count": 0,
+      "spurious_document_segments": 0,
+      "spurious_segment_ids": [],
+      "causal_links": {"total": 0, "valid": 0, "invalid_edges": []},
+      "rule_t1_t5_compliance": {"n_segments": 0, "generalized_category_ok": 0, "interaction_type_ok": 0, "sediment_transport_phase_ok": 0},
+      "hm_km_unit_errors": 0,
+      "notable_errors": [],
+      "scores_0_to_4": {"completeness": 0.0, "causality": 0.0, "factual_support": 0.0, "terminology_clarity": 0.0, "taxonomy_rules": 0.0},
+      "total_score_out_of_20": 0.0
+    },
+    "Arm_2": { ... },
+    "Arm_3": { ... }
+  },
+  "blind_ranking": ["Arm_X", "Arm_Y", "Arm_Z"]
+}
+```
 
----
+================================================================================
+EVENT: Schnannerbach (AT)
+================================================================================
+You are a strict, independent geomorphology and hazard-informatics blind evaluator (`gemini-4-neon`).
+Read ONLY these two files (do NOT read any other files, blind keys, or prior audits):
+1. `<repo>/multi_hazard_pipeline/config.py` (for the exact 3-axis taxonomy decision rules `T1–T5` and allowed labels).
+2. `<repo>/outputs/qwen_28e0347_benchmark/joint_blind_packets/Schnannerbach.json` (contains complete original German `source_chunks`, the raw reference segments with fixed binary `evidenced_in_pdf` flags, and 3 anonymized candidate arms: `Arm_1`, `Arm_2`, `Arm_3`).
 
-## Event-Specific Symmetric Substitutions (Applied Identically to Arm_1, Arm_2, and Arm_3 Within Each Event)
+Evaluate `Arm_1`, `Arm_2`, and `Arm_3` head-to-head purely against the German `source_chunks`, `reference_segments`, and `T1–T5` rules in `config.py`.
+Apply these exact adjudication rules:
+- **Reference coverage (`ref_mapping` & `ref_covered_count`):** For EVERY reference segment where `evidenced_in_pdf == true`, list the candidate segment ID(s) that capture its core evidenced geomorphic process (put the primary/best-matching segment ID FIRST; empty list `[]` if missed). `ref_covered_count` = number of `evidenced_in_pdf == true` references with non-empty mapping.
+- **Document-level spurious stages (`spurious_document_segments`):** Count ONLY candidate segments whose core process is fabricated or unsupported anywhere in `source_chunks` (0 if all stages are grounded in `source_chunks`).
+- **Causal edge validity (`causal_links`):** Adjudicate EVERY directed predecessor link `(pred -> seg)` in `predecessor_segment_ids`. Mark an edge `valid` ONLY if the supplied German text supports a direct causal relation (not mere chronology, adjacency, spatial/causal inversion, or unsupported trigger link). List every invalid edge as `"pred->seg: concise reason"`. Verify `total == sum(len(predecessor_segment_ids))`.
+- **`T1–T5` rule compliance (`rule_t1_t5_compliance`):** Check EVERY `(segment x axis)` assignment against `config.py` rules `T1–T5`. Report `n_segments`, `generalized_category_ok`, `interaction_type_ok`, `sediment_transport_phase_ok`.
+- **Unit/terminology slips:** Explicitly check for any `hm -> km` stationing conversion errors (`hm` misrendered as `km` on a 35 hm stream) and geomorphic term slips.
+- **5-axis scores (`0.0–4.0` each, `0.1`-point precision, `total_score_out_of_20` = exact sum):** `completeness`, `causality`, `factual_support`, `terminology_clarity`, `taxonomy_rules`.
 
-1. **Seigesbach (`ref_evidenced = 8`):**
-   - Unit/terminology bullet specified: `Explicitly check for any hm -> km stationing conversion errors (excluding genuine L13 km 11.0) and chronological/causal inversions (e.g. saturation->storm, 6/7 June, surge order, 22:45 L13 bundling).`
-2. **Schnannerbach (`ref_evidenced = 4`):**
-   - Unit/terminology bullet specified: `Explicitly check for any hm -> km stationing conversion errors (hm misrendered as km on a 35 hm stream) and geomorphic term slips.`
-3. **Firschnitzbach (`ref_evidenced = 7`):**
-   - Spurious-stage bullet specified: `Count ONLY candidate segments whose core process is fabricated or unsupported anywhere in source_chunks (e.g., an event-stage claim inferred from static catchment background rather than 2020 event evidence; 0 if all stages are grounded in 2020 evidence in source_chunks).`
-4. **Schallerbach (`ref_evidenced = 10`) & Maierhofgraben (`ref_evidenced = 10`):**
-   - Used the exact core prompt with no additional event-specific cues.
-5. **Swiss Synthesis Excerpts — Glyssibach (`ref_evidenced = 3`), Rotlauibach (`ref_evidenced = 4`), Trachtbach (`ref_evidenced = 1`):**
-   - Packet description noted `from the Swiss 2005 BAFU/WSL national synthesis excerpt`; reference coverage specified `for {Event}`; spurious-stage bullet specified `(genuine secondary Swiss catchments present in source_chunks are NOT document-spurious, though off-target breadth can be reflected in completeness/causality granularity)`; causal-edge bullet specified `(not mere chronology, adjacency, or unsupported cross-catchment link)`; unit/terminology `hm -> km` bullet omitted (Swiss synthesis excerpts contain no `hm` stationing).
+Return ONLY a single valid JSON object (no markdown outside the JSON block) with this exact structure:
+```json
+{
+  "event": "Schnannerbach",
+  "ref_evidenced": 4,
+  "arms": {
+    "Arm_1": {
+      "model_segments": 0,
+      "ref_mapping": {"22": []},
+      "ref_covered_count": 0,
+      "spurious_document_segments": 0,
+      "spurious_segment_ids": [],
+      "causal_links": {"total": 0, "valid": 0, "invalid_edges": []},
+      "rule_t1_t5_compliance": {"n_segments": 0, "generalized_category_ok": 0, "interaction_type_ok": 0, "sediment_transport_phase_ok": 0},
+      "hm_km_unit_errors": 0,
+      "notable_errors": [],
+      "scores_0_to_4": {"completeness": 0.0, "causality": 0.0, "factual_support": 0.0, "terminology_clarity": 0.0, "taxonomy_rules": 0.0},
+      "total_score_out_of_20": 0.0
+    },
+    "Arm_2": { ... },
+    "Arm_3": { ... }
+  },
+  "blind_ranking": ["Arm_X", "Arm_Y", "Arm_Z"]
+}
+```
+
+================================================================================
+EVENT: Firschnitzbach (AT)
+================================================================================
+You are a strict, independent geomorphology and hazard-informatics blind evaluator (`gemini-4-neon`).
+Read ONLY these two files (do NOT read any other files, blind keys, or prior audits):
+1. `<repo>/multi_hazard_pipeline/config.py` (for the exact 3-axis taxonomy decision rules `T1–T5` and allowed labels).
+2. `<repo>/outputs/qwen_28e0347_benchmark/joint_blind_packets/Firschnitzbach.json` (contains complete original German `source_chunks`, the raw reference segments with fixed binary `evidenced_in_pdf` flags, and 3 anonymized candidate arms: `Arm_1`, `Arm_2`, `Arm_3`).
+
+Evaluate `Arm_1`, `Arm_2`, and `Arm_3` head-to-head purely against the German `source_chunks`, `reference_segments`, and `T1–T5` rules in `config.py`.
+Apply these exact adjudication rules:
+- **Reference coverage (`ref_mapping` & `ref_covered_count`):** For EVERY reference segment where `evidenced_in_pdf == true`, list the candidate segment ID(s) that capture its core evidenced geomorphic process (put the primary/best-matching segment ID FIRST; empty list `[]` if missed). `ref_covered_count` = number of `evidenced_in_pdf == true` references with non-empty mapping.
+- **Document-level spurious stages (`spurious_document_segments`):** Count ONLY candidate segments whose core process is fabricated or unsupported anywhere in `source_chunks` (e.g., an event-stage claim inferred from static catchment background rather than 2020 event evidence; 0 if all stages are grounded in 2020 evidence in `source_chunks`).
+- **Causal edge validity (`causal_links`):** Adjudicate EVERY directed predecessor link `(pred -> seg)` in `predecessor_segment_ids`. Mark an edge `valid` ONLY if the supplied German text supports a direct causal relation (not mere chronology, adjacency, spatial/causal inversion, or unsupported trigger link). List every invalid edge as `"pred->seg: concise reason"`. Verify `total == sum(len(predecessor_segment_ids))`.
+- **`T1–T5` rule compliance (`rule_t1_t5_compliance`):** Check EVERY `(segment x axis)` assignment against `config.py` rules `T1–T5`. Report `n_segments`, `generalized_category_ok`, `interaction_type_ok`, `sediment_transport_phase_ok`.
+- **Unit/terminology slips:** Explicitly check for any `hm -> km` stationing conversion errors and geomorphic term slips.
+- **5-axis scores (`0.0–4.0` each, `0.1`-point precision, `total_score_out_of_20` = exact sum):** `completeness`, `causality`, `factual_support`, `terminology_clarity`, `taxonomy_rules`.
+
+Return ONLY a single valid JSON object (no markdown outside the JSON block) with this exact structure:
+```json
+{
+  "event": "Firschnitzbach",
+  "ref_evidenced": 7,
+  "arms": {
+    "Arm_1": {
+      "model_segments": 0,
+      "ref_mapping": {"31": []},
+      "ref_covered_count": 0,
+      "spurious_document_segments": 0,
+      "spurious_segment_ids": [],
+      "causal_links": {"total": 0, "valid": 0, "invalid_edges": []},
+      "rule_t1_t5_compliance": {"n_segments": 0, "generalized_category_ok": 0, "interaction_type_ok": 0, "sediment_transport_phase_ok": 0},
+      "hm_km_unit_errors": 0,
+      "notable_errors": [],
+      "scores_0_to_4": {"completeness": 0.0, "causality": 0.0, "factual_support": 0.0, "terminology_clarity": 0.0, "taxonomy_rules": 0.0},
+      "total_score_out_of_20": 0.0
+    },
+    "Arm_2": { ... },
+    "Arm_3": { ... }
+  },
+  "blind_ranking": ["Arm_X", "Arm_Y", "Arm_Z"]
+}
+```
+
+================================================================================
+EVENT: Maierhofgraben (AT)
+================================================================================
+You are a strict, independent geomorphology and hazard-informatics blind evaluator (`gemini-4-neon`).
+Read ONLY these two files (do NOT read any other files, blind keys, or prior audits):
+1. `<repo>/multi_hazard_pipeline/config.py` (for the exact 3-axis taxonomy decision rules `T1–T5` and allowed labels).
+2. `<repo>/outputs/qwen_28e0347_benchmark/joint_blind_packets/Maierhofgraben.json` (contains complete original German `source_chunks`, the raw reference segments with fixed binary `evidenced_in_pdf` flags, and 3 anonymized candidate arms: `Arm_1`, `Arm_2`, `Arm_3`).
+
+Evaluate `Arm_1`, `Arm_2`, and `Arm_3` head-to-head purely against the German `source_chunks`, `reference_segments`, and `T1–T5` rules in `config.py`.
+Apply these exact adjudication rules:
+- **Reference coverage (`ref_mapping` & `ref_covered_count`):** For EVERY reference segment where `evidenced_in_pdf == true`, list the candidate segment ID(s) that capture its core evidenced geomorphic process (put the primary/best-matching segment ID FIRST; empty list `[]` if missed). `ref_covered_count` = number of `evidenced_in_pdf == true` references with non-empty mapping.
+- **Document-level spurious stages (`spurious_document_segments`):** Count ONLY candidate segments whose core process is fabricated or unsupported anywhere in `source_chunks` (0 if all stages are grounded in `source_chunks`).
+- **Causal edge validity (`causal_links`):** Adjudicate EVERY directed predecessor link `(pred -> seg)` in `predecessor_segment_ids`. Mark an edge `valid` ONLY if the supplied German text supports a direct causal relation (not mere chronology, adjacency, spatial/causal inversion, or unsupported trigger link). List every invalid edge as `"pred->seg: concise reason"`. Verify `total == sum(len(predecessor_segment_ids))`.
+- **`T1–T5` rule compliance (`rule_t1_t5_compliance`):** Check EVERY `(segment x axis)` assignment against `config.py` rules `T1–T5`. Report `n_segments`, `generalized_category_ok`, `interaction_type_ok`, `sediment_transport_phase_ok`.
+- **Unit/terminology slips:** Explicitly check for any `hm -> km` stationing conversion errors and geomorphic term slips.
+- **5-axis scores (`0.0–4.0` each, `0.1`-point precision, `total_score_out_of_20` = exact sum):** `completeness`, `causality`, `factual_support`, `terminology_clarity`, `taxonomy_rules`.
+
+Return ONLY a single valid JSON object (no markdown outside the JSON block) with this exact structure:
+```json
+{
+  "event": "Maierhofgraben",
+  "ref_evidenced": 10,
+  "arms": {
+    "Arm_1": {
+      "model_segments": 0,
+      "ref_mapping": {"40": []},
+      "ref_covered_count": 0,
+      "spurious_document_segments": 0,
+      "spurious_segment_ids": [],
+      "causal_links": {"total": 0, "valid": 0, "invalid_edges": []},
+      "rule_t1_t5_compliance": {"n_segments": 0, "generalized_category_ok": 0, "interaction_type_ok": 0, "sediment_transport_phase_ok": 0},
+      "hm_km_unit_errors": 0,
+      "notable_errors": [],
+      "scores_0_to_4": {"completeness": 0.0, "causality": 0.0, "factual_support": 0.0, "terminology_clarity": 0.0, "taxonomy_rules": 0.0},
+      "total_score_out_of_20": 0.0
+    },
+    "Arm_2": { ... },
+    "Arm_3": { ... }
+  },
+  "blind_ranking": ["Arm_X", "Arm_Y", "Arm_Z"]
+}
+```
+
+================================================================================
+EVENT: Glyssibach (CH)
+================================================================================
+You are a strict, independent geomorphology and hazard-informatics blind evaluator (`gemini-4-neon`).
+Read ONLY these two files (do NOT read any other files, blind keys, or prior audits):
+1. `<repo>/multi_hazard_pipeline/config.py` (for the exact 3-axis taxonomy decision rules `T1–T5` and allowed labels).
+2. `<repo>/outputs/qwen_28e0347_benchmark/joint_blind_packets/Glyssibach.json` (contains complete original German `source_chunks` from the Swiss 2005 BAFU/WSL national synthesis excerpt, the raw reference segments with fixed binary `evidenced_in_pdf` flags, and 3 anonymized candidate arms: `Arm_1`, `Arm_2`, `Arm_3`).
+
+Evaluate `Arm_1`, `Arm_2`, and `Arm_3` head-to-head purely against the German `source_chunks`, `reference_segments`, and `T1–T5` rules in `config.py`.
+Apply these exact adjudication rules:
+- **Reference coverage (`ref_mapping` & `ref_covered_count`):** For EVERY reference segment where `evidenced_in_pdf == true`, list the candidate segment ID(s) that capture its core evidenced geomorphic process for Glyssibach (put the primary/best-matching segment ID FIRST; empty list `[]` if missed). `ref_covered_count` = number of `evidenced_in_pdf == true` references with non-empty mapping.
+- **Document-level spurious stages (`spurious_document_segments`):** Count ONLY candidate segments whose core process is fabricated or unsupported anywhere in `source_chunks` (genuine secondary Swiss catchments present in `source_chunks` are NOT document-spurious, though off-target breadth can be reflected in `completeness`/`causality` granularity).
+- **Causal edge validity (`causal_links`):** Adjudicate EVERY directed predecessor link `(pred -> seg)` in `predecessor_segment_ids`. Mark an edge `valid` ONLY if the supplied German text supports a direct causal relation (not mere chronology, adjacency, or unsupported cross-catchment link). List every invalid edge as `"pred->seg: concise reason"`. Verify `total == sum(len(predecessor_segment_ids))`.
+- **`T1–T5` rule compliance (`rule_t1_t5_compliance`):** Check EVERY `(segment x axis)` assignment against `config.py` rules `T1–T5`. Report `n_segments`, `generalized_category_ok`, `interaction_type_ok`, `sediment_transport_phase_ok`.
+- **5-axis scores (`0.0–4.0` each, `0.1`-point precision, `total_score_out_of_20` = exact sum):** `completeness`, `causality`, `factual_support`, `terminology_clarity`, `taxonomy_rules`.
+
+Return ONLY a single valid JSON object (no markdown outside the JSON block) with this exact structure:
+```json
+{
+  "event": "Glyssibach",
+  "ref_evidenced": 3,
+  "arms": {
+    "Arm_1": {
+      "model_segments": 0,
+      "ref_mapping": {"51": [], "56": [], "60": []},
+      "ref_covered_count": 0,
+      "spurious_document_segments": 0,
+      "spurious_segment_ids": [],
+      "causal_links": {"total": 0, "valid": 0, "invalid_edges": []},
+      "rule_t1_t5_compliance": {"n_segments": 0, "generalized_category_ok": 0, "interaction_type_ok": 0, "sediment_transport_phase_ok": 0},
+      "hm_km_unit_errors": 0,
+      "notable_errors": [],
+      "scores_0_to_4": {"completeness": 0.0, "causality": 0.0, "factual_support": 0.0, "terminology_clarity": 0.0, "taxonomy_rules": 0.0},
+      "total_score_out_of_20": 0.0
+    },
+    "Arm_2": { ... },
+    "Arm_3": { ... }
+  },
+  "blind_ranking": ["Arm_X", "Arm_Y", "Arm_Z"]
+}
+```
+
+================================================================================
+EVENT: Rotlauibach (CH)
+================================================================================
+You are a strict, independent geomorphology and hazard-informatics blind evaluator (`gemini-4-neon`).
+Read ONLY these two files (do NOT read any other files, blind keys, or prior audits):
+1. `<repo>/multi_hazard_pipeline/config.py` (for the exact 3-axis taxonomy decision rules `T1–T5` and allowed labels).
+2. `<repo>/outputs/qwen_28e0347_benchmark/joint_blind_packets/Rotlauibach.json` (contains complete original German `source_chunks` from the Swiss 2005 BAFU/WSL national synthesis excerpt, the raw reference segments with fixed binary `evidenced_in_pdf` flags, and 3 anonymized candidate arms: `Arm_1`, `Arm_2`, `Arm_3`).
+
+Evaluate `Arm_1`, `Arm_2`, and `Arm_3` head-to-head purely against the German `source_chunks`, `reference_segments`, and `T1–T5` rules in `config.py`.
+Apply these exact adjudication rules:
+- **Reference coverage (`ref_mapping` & `ref_covered_count`):** For EVERY reference segment where `evidenced_in_pdf == true`, list the candidate segment ID(s) that capture its core evidenced geomorphic process for Rotlauibach (put the primary/best-matching segment ID FIRST; empty list `[]` if missed). `ref_covered_count` = number of `evidenced_in_pdf == true` references with non-empty mapping.
+- **Document-level spurious stages (`spurious_document_segments`):** Count ONLY candidate segments whose core process is fabricated or unsupported anywhere in `source_chunks` (genuine secondary Swiss catchments present in `source_chunks` are NOT document-spurious, though off-target breadth can be reflected in `completeness`/`causality` granularity).
+- **Causal edge validity (`causal_links`):** Adjudicate EVERY directed predecessor link `(pred -> seg)` in `predecessor_segment_ids`. Mark an edge `valid` ONLY if the supplied German text supports a direct causal relation (not mere chronology, adjacency, or unsupported cross-catchment link). List every invalid edge as `"pred->seg: concise reason"`. Verify `total == sum(len(predecessor_segment_ids))`.
+- **`T1–T5` rule compliance (`rule_t1_t5_compliance`):** Check EVERY `(segment x axis)` assignment against `config.py` rules `T1–T5`. Report `n_segments`, `generalized_category_ok`, `interaction_type_ok`, `sediment_transport_phase_ok`.
+- **5-axis scores (`0.0–4.0` each, `0.1`-point precision, `total_score_out_of_20` = exact sum):** `completeness`, `causality`, `factual_support`, `terminology_clarity`, `taxonomy_rules`.
+
+Return ONLY a single valid JSON object (no markdown outside the JSON block) with this exact structure:
+```json
+{
+  "event": "Rotlauibach",
+  "ref_evidenced": 4,
+  "arms": {
+    "Arm_1": {
+      "model_segments": 0,
+      "ref_mapping": {"62": [], "63": [], "66": [], "68": []},
+      "ref_covered_count": 0,
+      "spurious_document_segments": 0,
+      "spurious_segment_ids": [],
+      "causal_links": {"total": 0, "valid": 0, "invalid_edges": []},
+      "rule_t1_t5_compliance": {"n_segments": 0, "generalized_category_ok": 0, "interaction_type_ok": 0, "sediment_transport_phase_ok": 0},
+      "hm_km_unit_errors": 0,
+      "notable_errors": [],
+      "scores_0_to_4": {"completeness": 0.0, "causality": 0.0, "factual_support": 0.0, "terminology_clarity": 0.0, "taxonomy_rules": 0.0},
+      "total_score_out_of_20": 0.0
+    },
+    "Arm_2": { ... },
+    "Arm_3": { ... }
+  },
+  "blind_ranking": ["Arm_X", "Arm_Y", "Arm_Z"]
+}
+```
+
+================================================================================
+EVENT: Trachtbach (CH)
+================================================================================
+You are a strict, independent geomorphology and hazard-informatics blind evaluator (`gemini-4-neon`).
+Read ONLY these two files (do NOT read any other files, blind keys, or prior audits):
+1. `<repo>/multi_hazard_pipeline/config.py` (for the exact 3-axis taxonomy decision rules `T1–T5` and allowed labels).
+2. `<repo>/outputs/qwen_28e0347_benchmark/joint_blind_packets/Trachtbach.json` (contains complete original German `source_chunks` from the Swiss 2005 BAFU/WSL national synthesis excerpt, the raw reference segments with fixed binary `evidenced_in_pdf` flags, and 3 anonymized candidate arms: `Arm_1`, `Arm_2`, `Arm_3`).
+
+Evaluate `Arm_1`, `Arm_2`, and `Arm_3` head-to-head purely against the German `source_chunks`, `reference_segments`, and `T1–T5` rules in `config.py`.
+Apply these exact adjudication rules:
+- **Reference coverage (`ref_mapping` & `ref_covered_count`):** For EVERY reference segment where `evidenced_in_pdf == true`, list the candidate segment ID(s) that capture its core evidenced geomorphic process for Trachtbach (put the primary/best-matching segment ID FIRST; empty list `[]` if missed). `ref_covered_count` = number of `evidenced_in_pdf == true` references with non-empty mapping.
+- **Document-level spurious stages (`spurious_document_segments`):** Count ONLY candidate segments whose core process is fabricated or unsupported anywhere in `source_chunks` (genuine secondary Swiss catchments present in `source_chunks` are NOT document-spurious, though off-target breadth can be reflected in `completeness`/`causality` granularity).
+- **Causal edge validity (`causal_links`):** Adjudicate EVERY directed predecessor link `(pred -> seg)` in `predecessor_segment_ids`. Mark an edge `valid` ONLY if the supplied German text supports a direct causal relation (not mere chronology, adjacency, or unsupported cross-catchment link). List every invalid edge as `"pred->seg: concise reason"`. Verify `total == sum(len(predecessor_segment_ids))`.
+- **`T1–T5` rule compliance (`rule_t1_t5_compliance`):** Check EVERY `(segment x axis)` assignment against `config.py` rules `T1–T5`. Report `n_segments`, `generalized_category_ok`, `interaction_type_ok`, `sediment_transport_phase_ok`.
+- **5-axis scores (`0.0–4.0` each, `0.1`-point precision, `total_score_out_of_20` = exact sum):** `completeness`, `causality`, `factual_support`, `terminology_clarity`, `taxonomy_rules`.
+
+Return ONLY a single valid JSON object (no markdown outside the JSON block) with this exact structure:
+```json
+{
+  "event": "Trachtbach",
+  "ref_evidenced": 1,
+  "arms": {
+    "Arm_1": {
+      "model_segments": 0,
+      "ref_mapping": {"71": []},
+      "ref_covered_count": 0,
+      "spurious_document_segments": 0,
+      "spurious_segment_ids": [],
+      "causal_links": {"total": 0, "valid": 0, "invalid_edges": []},
+      "rule_t1_t5_compliance": {"n_segments": 0, "generalized_category_ok": 0, "interaction_type_ok": 0, "sediment_transport_phase_ok": 0},
+      "hm_km_unit_errors": 0,
+      "notable_errors": [],
+      "scores_0_to_4": {"completeness": 0.0, "causality": 0.0, "factual_support": 0.0, "terminology_clarity": 0.0, "taxonomy_rules": 0.0},
+      "total_score_out_of_20": 0.0
+    },
+    "Arm_2": { ... },
+    "Arm_3": { ... }
+  },
+  "blind_ranking": ["Arm_X", "Arm_Y", "Arm_Z"]
+}
+```

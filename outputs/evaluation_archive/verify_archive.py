@@ -77,6 +77,10 @@ def main() -> None:
             "qe": sum(int(r["exact_quotes"]) for r in sub),
             "qf": sum(int(r["casefold_quotes"]) for r in sub),
             "qt": sum(int(r["total_quotes"]) for r in sub),
+            "qe_at": sum(int(r["exact_quotes"]) for r in at_s),
+            "qt_at": sum(int(r["total_quotes"]) for r in at_s),
+            "qe_ch": sum(int(r["exact_quotes"]) for r in ch_s),
+            "qt_ch": sum(int(r["total_quotes"]) for r in ch_s),
             "mean20": r2(sum(float(r["blind_total_20"]) for r in sub) / 8),
             "at20": r2(sum(float(r["blind_total_20"]) for r in at_s) / 5),
             "ch20": r2(sum(float(r["blind_total_20"]) for r in ch_s) / 3),
@@ -105,12 +109,15 @@ def main() -> None:
     assert (dg["mean20"], dg["at20"], dg["ch20"], dg["comp"], dg["caus"], dg["caus_at"], dg["caus_ch"]) == (13.99, 14.98, 12.33, 2.84, 2.49, 2.65, 2.23)
     assert (dg["starts"], dg["starts_at"], dg["starts_ch"], dg["branch"]) == (11, 7, 4, 18)
     assert (dr["starts"], dr["starts_at"], dr["starts_ch"], dr["qe"], dr["qf"], dr["qt"], dr["t_ok"], dr["t_mx"], dr["pass_n"]) == (10, 7, 3, 271, 272, 272, 213, 255, 8)
+    assert (dr["rec_at"], dr["rec_ch"], dr["ev_at"], dr["et_at"], dr["ev_ch"], dr["et_ch"], dr["qe_at"], dr["qt_at"], dr["qe_ch"], dr["qt_ch"]) == (35, 7, 38, 50, 31, 33, 203, 204, 68, 68)
     assert (pt["starts"], pt["starts_at"], pt["starts_ch"], pt["qe"], pt["qf"], pt["qt"], pt["t_ok"], pt["t_mx"], pt["pass_n"]) == (12, 5, 7, 337, 337, 337, 250, 291, 8)
+    assert (pt["rec_at"], pt["rec_ch"], pt["ev_at"], pt["et_at"], pt["ev_ch"], pt["et_ch"], pt["qe_at"], pt["qt_at"], pt["qe_ch"], pt["qt_ch"]) == (38, 7, 49, 60, 25, 33, 246, 246, 91, 91)
+    assert (dg["qe_at"], dg["qt_at"], dg["qe_ch"], dg["qt_ch"]) == (207, 208, 70, 70)
     assert (dr["mean20"], dr["at20"], dr["ch20"], dr["spur"], dr["ev"], dr["et"], dr["comp"], dr["caus"]) == (14.04, 14.02, 14.07, 3, 69, 83, 2.96, 2.83)
     assert (pt["mean20"], pt["at20"], pt["ch20"], pt["spur"], pt["ev"], pt["et"], pt["comp"], pt["caus"]) == (14.55, 15.44, 13.07, 2, 74, 93, 3.38, 2.71)
     dg_pass = [r for r in abl if r["arm"] == "direct_glossary" and r["status"] == "pass"]
     assert (sum(int(r["causal_total"]) - int(r["causal_valid"]) for r in dg_pass), sum(int(r["causal_total"]) for r in dg_pass)) == (20, 80)
-    print(f"[OK] Dec 14 translation ablation: tokens {tok_drop:.1f}%, wall {wall_drop:.1f}%, fb {fb_drop:.1f}%, dg={dg['segs']} segs (11 starts, 18 branching, 20/80 unflagged on 7 pass) / {dg['ev']}/{dg['et']} edges / quotes {dg['qe']}/{dg['qt']}")
+    print(f"[OK] Dec 14 translation ablation: tokens {tok_drop:.1f}%, wall {wall_drop:.1f}%, fb {fb_drop:.1f}%, dg={dg['segs']} segs (11 starts, 18 branching, 20/80 unsupported links on passing-run rows) / {dg['ev']}/{dg['et']} edges / all AT/CH splits & quotes verified")
 
     bc = read_csv("batch_density_control_dec14_ledger.csv")
     assert len(bc) == 9
@@ -119,7 +126,17 @@ def main() -> None:
         for arm in ("direct_glossary_12k", "direct_glossary_6k", "pre_translate")
     }
     assert bc_comp == {"direct_glossary_12k": 2.93, "direct_glossary_6k": 3.33, "pre_translate": 3.70}
-    print(f"[OK] Dec 14 3-event batch control completeness: 12k={bc_comp['direct_glossary_12k']:.2f} -> 6k={bc_comp['direct_glossary_6k']:.2f} vs pre_translate={bc_comp['pre_translate']:.2f}")
+    # Assert 6 identical-output cross-context rescoring differences (MAD = 1.16/20, max = 2.40)
+    abl_idx = {(r["event"], r["arm"]): r for r in abl}
+    bc_idx = {(r["event"], r["arm"]): r for r in bc}
+    rescore_diffs = [
+        abs(float(abl_idx[(ev, a1)]["blind_total_20"]) - float(bc_idx[(ev, a2)]["blind_total_20"]))
+        for ev in ("Schnannerbach", "Maierhofgraben", "Schallerbach")
+        for a1, a2 in (("direct_glossary", "direct_glossary_12k"), ("pre_translate", "pre_translate"))
+    ]
+    assert r2(sum(rescore_diffs) / len(rescore_diffs)) == 1.16 and r2(max(rescore_diffs)) == 2.40
+    assert (int(abl_idx[("Maierhofgraben", "direct_glossary")]["causal_valid"]), int(bc_idx[("Maierhofgraben", "direct_glossary_12k")]["causal_valid"])) == (6, 11)
+    print(f"[OK] Dec 14 3-event batch control completeness: 12k={bc_comp['direct_glossary_12k']:.2f} -> 6k={bc_comp['direct_glossary_6k']:.2f} vs pre_translate={bc_comp['pre_translate']:.2f}; 6 identical-output rescore MAD=1.16/20 (max 2.40)")
 
     # 3. Commit-28e0347 Co-Shuffled 3-Arm Benchmark (24 runs; All-8, AT-5, AT-4 excl. Schnannerbach, CH-3)
     b3 = read_csv("benchmark_28e0347_3arm_blind_ledger.csv")
@@ -141,6 +158,10 @@ def main() -> None:
             "qe": sum(int(r["exact_quotes"]) for r in sub),
             "qf": sum(int(r["casefold_quotes"]) for r in sub),
             "qt": sum(int(r["total_quotes"]) for r in sub),
+            "qe_at": sum(int(r["exact_quotes"]) for r in at_s),
+            "qt_at": sum(int(r["total_quotes"]) for r in at_s),
+            "qe_ch": sum(int(r["exact_quotes"]) for r in ch_s),
+            "qt_ch": sum(int(r["total_quotes"]) for r in ch_s),
             "fb": sum(int(r["citation_fallbacks"]) for r in sub),
             "rep": sum(int(r["repairs"]) for r in sub),
             "wins": sum(1 for r in sub if int(r["blind_rank"]) == 1),
@@ -164,12 +185,13 @@ def main() -> None:
     assert abs(q_all["wall"] / ca_all["wall"] - 4.9) < 0.1 and abs(cs_all["wall"] / ca_all["wall"] - 3.2) < 0.1
 
     for ctry, exp in [
-        ("AT", ((47, 60, 13.52, 6, 2.44, 38, 141, 177, 4, 0), (63, 68, 18.02, 10, 3.30, 37, 175, 183, 9, 3), (55, 68, 17.20, 7, 2.94, 36, 170, 177, 0, 0))),
-        ("CH", ((27, 33, 11.77, 4, 2.03, 7, 84, 102, 2, 0), (34, 35, 15.67, 13, 2.57, 8, 107, 111, 5, 0), (21, 22, 19.23, 3, 3.80, 8, 57, 57, 0, 0))),
+        ("AT", ((47, 60, 13.52, 6, 2.44, 38, 141, 177, 4, 0, 194, 195, 0), (63, 68, 18.02, 10, 3.30, 37, 175, 183, 9, 3, 291, 291, 3), (55, 68, 17.20, 7, 2.94, 36, 170, 177, 0, 0, 236, 236, 2))),
+        ("CH", ((27, 33, 11.77, 4, 2.03, 7, 84, 102, 2, 0, 62, 63, 0), (34, 35, 15.67, 13, 2.57, 8, 107, 111, 5, 0, 102, 102, 0), (21, 22, 19.23, 3, 3.80, 8, 57, 57, 0, 0, 48, 48, 3))),
     ]:
         for arm, e in zip(("qwen_staged_28e0347", "claude_staged_28e0347", "claude_agent_28e0347"), exp):
             a = agg(arm, lambda r, c=ctry: r["country"] == c)
-            assert (a["cv"], a["ct"], a["m20"], a["starts"], a["mcaus"], a["rec"], a["tok"], a["tmx"], a["rep"], a["blk"]) == e, (ctry, arm, a, e)
+            assert (a["cv"], a["ct"], a["m20"], a["starts"], a["mcaus"], a["rec"], a["tok"], a["tmx"], a["rep"], a["blk"], a["qe"], a["qt"], a["wins"]) == e, (ctry, arm, a, e)
+    assert sum(int(r["llm_calls"]) for r in b3 if r["arm"] == "claude_agent_28e0347") == 66
 
     q_at4 = agg("qwen_staged_28e0347", lambda r: r["country"] == "AT" and r["event"] != "Schnannerbach")
     cs_at4 = agg("claude_staged_28e0347", lambda r: r["country"] == "AT" and r["event"] != "Schnannerbach")
@@ -199,9 +221,10 @@ def main() -> None:
     assert sum(1 for r in rep if r["status"] == "pass") == 8
     assert abs(sum(float(r["wall_seconds"]) for r in rep) - 4266.1) < 0.2
     j_res = {}
-    for ev in ("Firschnitzbach", "Glyssibach", "Seigesbach"):
+    for ev, exp_q in (("Firschnitzbach", 50), ("Glyssibach", 73), ("Seigesbach", 157)):
         sub = [r for r in rep if r["event"] == ev]
         assert len({r["r0_seg_batch_prompt_tokens"] for r in sub}) == 1
+        assert sum(int(r["exact_quotes"]) for r in sub) == exp_q and sum(int(r["total_quotes"]) for r in sub) == exp_q
         pages = [set(json.loads(r["cited_pages_json"])) for r in sub]
         cats = [json.loads(r["cat_counts_json"]) for r in sub]
         ints = [json.loads(r["int_counts_json"]) for r in sub]
@@ -262,6 +285,15 @@ def main() -> None:
     assert by_pid["51a"]["audit_verdict"] == "source_supported" and by_pid["51a"]["location_confidence"] == "medium"
     assert by_pid["63a"]["audit_verdict"] == "substantive_error" and by_pid["63a"]["location_confidence"] == "high"
     assert all(r["primary_error_class"] == "overbroad_or_unsupported" for r in errs if r["country"] == "CH")
+    # Assert 80-stage abstention cross-tabulation against reference_47_eligibility_ledger.csv & 63a sensitivity
+    ref_map = {r["seg_id"]: r["evidenced_in_pdf"] for r in ref}
+    xtab = Counter((ref_map[sid], verd) for (_, sid), verd in seg_v.items())
+    assert dict(xtab) == {
+        ("yes", "source_supported"): 27, ("yes", "substantive_error"): 20,
+        ("no", "justified_abstention"): 16, ("no", "substantive_error"): 12, ("no", "source_supported"): 5,
+    }, dict(xtab)
+    # Accepting 63a sensitivity: 34/67 (50.7%) supported, 9/16 CH errors
+    assert (len(supp) + 1, sum(1 for r in errs if r["country"] == "CH") - 1) == (34, 9)
 
     sev = read_csv("spatial_event_summary.csv")
     assert len(sev) == 8
@@ -315,14 +347,18 @@ def main() -> None:
     assert (sum(int(r["bnd_unknown"]) for r in sev), sum(int(r["bnd_low"]) for r in sev), sum(int(r["bnd_medium"]) for r in sev), sum(int(r["bnd_high"]) for r in sev)) == (55, 8, 1, 0)
     assert (sum(int(r["auto_review_flags"]) for r in sev if r["country"] == "AT"), sum(int(r["auto_review_flags"]) for r in sev if r["country"] == "CH")) == (11, 0)
     assert abs(sum(float(r["wall_minutes"]) for r in sev) - 270.89) < 0.05
-    print("[OK] Spatial audit & all 8 per-event Table 2 rows independently reconstructed and verified: 33/67 (49.3%) supported, 6 narrowed_yes (15a/21a/51a/70a/75a/80a), ext 3/13 (23.1%) vs loc 30/54 (55.6%), segs 32/32/16, classes 19/8/5/2, flags 11 AT / 0 CH, 270.89 min")
+    print("[OK] Spatial audit & Table 2 segment/feature/boundary rows reconstructed (flags & runtimes via spatial_event_summary.csv): 33/67 (49.3%) supported (63a sens. 34/67), 16/16 abstention precision (16/33 recall, 5/6 narrowed_yes rescue), 11 AT / 0 CH flags, 270.89 min")
 
-    # 7. Oct 15 -> Oct 20 24-issue tracker
+    # 7. Oct 15 -> Oct 20 24-issue tracker (incl. AT/CH splits)
     tr = read_csv("oct15_to_oct20_24_issues_tracker.csv")
     assert len(tr) == 24
     tc = Counter(r["oct20_status"] for r in tr)
+    tc_at = Counter(r["oct20_status"] for r in tr if r["country"] == "AT")
+    tc_ch = Counter(r["oct20_status"] for r in tr if r["country"] == "CH")
     assert dict(tc) == {"resolved": 11, "partially_resolved": 11, "persisted": 2}
-    print("[OK] Oct 15 -> Oct 20 24-issue tracker verified: 11 resolved, 11 partially_resolved, 2 persisted")
+    assert dict(tc_at) == {"resolved": 6, "partially_resolved": 8, "persisted": 1}
+    assert dict(tc_ch) == {"resolved": 5, "partially_resolved": 3, "persisted": 1}
+    print("[OK] Oct 15 -> Oct 20 24-issue tracker verified: 11 resolved (6 AT/5 CH), 11 partially_resolved (8 AT/3 CH), 2 persisted (1 AT/1 CH)")
     print("\nALL ARCHIVE VERIFICATIONS PASSED SUCCESSFULLY.")
 
 
