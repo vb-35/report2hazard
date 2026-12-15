@@ -68,7 +68,7 @@
 </section>
 <section class="panel upload-panel page-section form-section" aria-labelledby="settings-heading">
 <h2 id="settings-heading"><span class="step-number">4</span>Settings</h2>
-<label class="checkbox"><input type="checkbox" name="translate" {% if not form or form.get('translate') %}checked{% endif %}>Translate the report text to English first (one extra model step)</label>
+<label class="checkbox"><input type="checkbox" name="translate" {% if form and form.get('translate') %}checked{% endif %}>Translate the report text to English first (optional; default reads original language directly)</label>
 {% include "_localization_options.html" %}
 <p id="provided-message" role="status" aria-live="polite"></p>
 <button type="submit">Start localization test →</button>

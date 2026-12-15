@@ -544,6 +544,8 @@ class PipelineConfig:
     min_segment_count_before_pdf_retry: int = 10  # retained for config compatibility
     max_correction_rounds: int = 2
     max_concurrency: int = 3
+    pre_translate: bool = False
+    glossary_in_prompts: bool = True
     mainly_english_threshold: float = 0.75
     language_min_confidence: float = 0.80
     language_min_margin: float = 0.20

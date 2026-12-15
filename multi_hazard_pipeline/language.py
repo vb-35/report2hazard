@@ -31,9 +31,13 @@ def language_settings(config: PipelineConfig) -> dict[str, float]:
 
 
 def recorded_language_config(config: PipelineConfig, manifest: dict[str, Any]) -> PipelineConfig:
-    """The settings a run was started with: language thresholds and, when recorded, its model provider."""
+    """The settings a run was started with: language thresholds, translation mode and, when recorded, its model provider."""
     saved = manifest.get("configuration", {})
-    config = replace(config, **{name: saved[name] for name in LANGUAGE_SETTINGS if name in saved})
+    overrides = {name: saved[name] for name in LANGUAGE_SETTINGS if name in saved}
+    for flag in ("pre_translate", "glossary_in_prompts"):
+        if flag in saved:
+            overrides[flag] = bool(saved[flag])
+    config = replace(config, **overrides)
     if saved.get("llm_provider"):
         # Corrections and edits keep the provider, model and effort the run started with.
         try:
@@ -237,17 +241,84 @@ def analyze_language(
     return analysis
 
 
+def direct_language_analysis(
+    source: dict[str, Any], config: PipelineConfig = DEFAULT_CONFIG,
+) -> dict[str, Any]:
+    """Offline language tagging for direct original-language extraction (never blocks or triggers pre-translation)."""
+    fingerprint = sha256(json.dumps(source, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+    analysis: dict[str, Any] = {
+        "source_fingerprint": fingerprint,
+        "detector_version": version("lingua-language-detector"),
+        "analysis_version": ANALYSIS_VERSION,
+        "settings": language_settings(config),
+        "counts": dict.fromkeys(SUPPORTED_SOURCE_LANGUAGES, 0),
+        "unresolved_count": 0,
+        "total_alphabetic_count": 0,
+        "files": {},
+        "chunks": {},
+        "translation_request_count": 0,
+        "direct_mode": True,
+    }
+    for text, locations in _original_chunks(source.get("chunks", [])):
+        spans = detect_spans(text, config) if text.strip() else []
+        for chunk, start, end in locations:
+            counts = dict.fromkeys(SUPPORTED_SOURCE_LANGUAGES, 0)
+            unresolved = 0
+            chunk_spans = []
+            for span in spans:
+                a, b = max(start, span["start"]), min(end, span["end"])
+                if a >= b:
+                    continue
+                count = alphabetic_count(text[a:b])
+                label = span["language"]
+                if label == "Unknown":
+                    unresolved += count
+                else:
+                    counts[label] += count
+                chunk_spans.append(span | {"start": a - start, "end": b - start, "alphabetic_count": count})
+            languages = [name for name, count in counts.items() if count]
+            label = "Unknown" if unresolved or not languages else languages[0] if len(languages) == 1 else "Mixed"
+            total = alphabetic_count(chunk["text"])
+            analysis["chunks"][chunk["chunk_id"]] = {
+                "languages": languages, "source_language": label,
+                "counts": counts, "unresolved_count": unresolved,
+                "total_alphabetic_count": total, "spans": chunk_spans,
+                "translation_applied": False,
+            }
+            file_id = chunk.get("document_id", chunk.get("filename", source.get("doc_id", "")))
+            file = analysis["files"].setdefault(file_id, {
+                "filename": chunk.get("filename", file_id),
+                "counts": dict.fromkeys(SUPPORTED_SOURCE_LANGUAGES, 0),
+                "unresolved_count": 0, "total_alphabetic_count": 0,
+            })
+            for aggregate in (analysis, file):
+                for name, count in counts.items():
+                    aggregate["counts"][name] += count
+                aggregate["unresolved_count"] += unresolved
+                aggregate["total_alphabetic_count"] += total
+    total_alpha = analysis["total_alphabetic_count"]
+    english = analysis["counts"]["English"]
+    unresolved_total = analysis["unresolved_count"]
+    analysis["english_share_lower"] = (english / total_alpha) if total_alpha else None
+    analysis["english_share_upper"] = ((english + unresolved_total) / total_alpha) if total_alpha else None
+    analysis["decision"] = "skip_translation"
+    return analysis
+
+
 def language_summary(analysis: dict[str, Any]) -> dict[str, Any]:
     keys = ("detector_version", "settings", "counts", "unresolved_count", "total_alphabetic_count",
             "english_share_lower", "english_share_upper", "decision", "translation_request_count")
     summary = {key: analysis[key] for key in keys}
     summary["languages"] = [name for name, count in analysis["counts"].items() if count]
-    summary["reason"] = {
-        "skip_translation": "Mainly English; minority-language passages retained for direct interpretation.",
-        "translate": "Report is not mainly English; English-only chunks pass through locally.",
-        "unresolved": "Uncertainty crosses the mainly-English threshold.",
-        "no_readable_text": "No readable alphabetic text.",
-    }[analysis["decision"]]
+    if analysis.get("direct_mode"):
+        summary["reason"] = "Direct original-language mode; domain glossary supplied in prompts and on-demand translation available for review."
+    else:
+        summary["reason"] = {
+            "skip_translation": "Mainly English; minority-language passages retained for direct interpretation.",
+            "translate": "Report is not mainly English; English-only chunks pass through locally.",
+            "unresolved": "Uncertainty crosses the mainly-English threshold.",
+            "no_readable_text": "No readable alphabetic text.",
+        }[analysis["decision"]]
     return summary
 
 

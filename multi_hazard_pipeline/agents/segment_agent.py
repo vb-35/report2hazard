@@ -358,12 +358,21 @@ def collect_segments_from_chunks(
     correction: dict[str, Any] | None = None,
     revise_chain: bool = False,
     config: PipelineConfig | None = None,
+    source_meta: dict[str, Any] | None = None,
 ) -> int:
     batches = batch_chunks(chunks, max_chars)
 
     def _run_batch(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
         projected, references = source_payload(batch, language_context, permanent_ids=bool(correction))
         validated_segments: list[dict[str, Any]] = []
+        glossary_terms: list[dict[str, str]] = []
+        system_prompt = SEGMENTATION_PROMPT + ("\n\n" + SEGMENT_CORRECTION_PROMPT if revise_chain else "")
+        if config is None or config.glossary_in_prompts:
+            from .translation_agent import GLOSSARY_PROMPT_GUIDANCE, glossary_for_chunks
+
+            glossary_terms = glossary_for_chunks(batch, source_meta)
+            if glossary_terms:
+                system_prompt = system_prompt + "\n\n" + GLOSSARY_PROMPT_GUIDANCE
 
         def validate(payload: Any) -> None:
             payload = resolve_chunk_ids(payload, references)
@@ -388,8 +397,9 @@ def collect_segments_from_chunks(
             raise ValueError("citation verification did not resolve all nonliteral quotes")
 
         client.complete_json(
-            system_prompt=SEGMENTATION_PROMPT + ("\n\n" + SEGMENT_CORRECTION_PROMPT if revise_chain else ""),
+            system_prompt=system_prompt,
             user_payload={
+                **({"terminology_mappings": glossary_terms} if glossary_terms else {}),
                 **projected,
                 **(correction or {}),
                 "correction_instruction": normalize_text(correction_instruction or "") or None,
@@ -442,7 +452,7 @@ def segment_agent(
                 client, doc_id=source["doc_id"], chunks=chunks, segments=revised,
                 max_chars=max(config.batch_max_chars, sum(sum(len(text) for text in text_payload(chunk).values()) for chunk in chunks)),
                 correction_instruction=correction_instruction, correction=correction, revise_chain=True,
-                language_context=language_prompt_context(source), config=config,
+                language_context=language_prompt_context(source), config=config, source_meta=source,
             )
         except PipelineError as exc:
             if "exceeding max_request_chars=" not in str(exc):
@@ -465,6 +475,7 @@ def segment_agent(
         language_context=language_prompt_context(source),
         correction=correction,
         config=config,
+        source_meta=source,
     )
     preliminary = consolidate_exact_duplicates(preliminary)
     validate_segment_chain({"segments": preliminary}, source)

@@ -3,7 +3,7 @@
 {% block body_class %}workspace-page{% endblock %}
 {% block styles %}<link rel="stylesheet" href="{{ url_for('static', filename='workspace-modern.css') }}">{% endblock %}
 {% block content %}
-<div id="workspace" data-url="{{ url_for('run_workspace', run_id=manifest.run_id) }}" data-labels='{{ controlled_labels | tojson }}'>
+<div id="workspace" data-url="{{ url_for('run_workspace', run_id=manifest.run_id) }}" data-translate-url="{{ url_for('translate_review', run_id=manifest.run_id) }}" data-labels='{{ controlled_labels | tojson }}'>
 <header class="workspace-header">
 {% if collection %}<nav class="collection-nav" aria-label="Reports in this collection">
 <a href="{{ url_for('run_detail', run_id=collection.run_id) }}">← Collection: {{ collection.title }}</a>
@@ -58,6 +58,7 @@
 <div class="reader-controls">
 <label>Document<select id="document-selector"></select></label>
 <label>Mode<select id="reader-mode"><option value="original">Original</option><option value="translation">Translation</option><option value="compare">Compare</option><option value="pdf">Original PDF</option></select></label>
+<button id="translate-review" type="button" class="secondary" hidden>Translate for review</button>
 <a id="source-access" class="button secondary" hidden>Download source file</a>
 </div>
 <p class="hint">Extracted text preserves available source references. It does not reproduce the original document layout.</p>

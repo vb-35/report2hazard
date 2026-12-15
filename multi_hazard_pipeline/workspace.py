@@ -144,7 +144,10 @@ def workspace_data(run_dir: Path, since: dict[str, str] | None = None) -> dict[s
     for _ in range(3):
         manifest_token = artifact_token(run_dir / "manifest.json")
         manifest = read_json(run_dir / "manifest.json")
-        tokens = {name: artifact_token(run_dir / name) for name in (*WORKSPACE_ARTIFACTS.values(), "human_review.json")}
+        tokens = {
+            name: artifact_token(run_dir / name)
+            for name in (*WORKSPACE_ARTIFACTS.values(), "human_review.json", "review_translations.json")
+        }
         retained = manifest.get("retained_artifacts", {})
         valid = {name: bool(token and token != retained.get(name)) for name, token in tokens.items()}
         # Legacy in-flight runs have no retained identities. Wait for stage completion
@@ -159,7 +162,10 @@ def workspace_data(run_dir: Path, since: dict[str, str] | None = None) -> dict[s
         if previous:
             chosen = next((name for name in ("candidate_report.json", "classified.json", "segments.json") if tokens[name]), None)
         versions = {
-            "reader": json.dumps([tokens["source.json"], valid["source.json"], tokens["translated.json"], valid["translated.json"], documents(manifest, manifest["run_id"])]),
+            "reader": json.dumps([
+                tokens["source.json"], valid["source.json"], tokens["translated.json"], valid["translated.json"],
+                tokens["review_translations.json"], documents(manifest, manifest["run_id"]),
+            ]),
             "results": json.dumps([chosen, tokens.get(chosen), previous, tokens["source.json"], tokens["self_evaluation.json"], valid["self_evaluation.json"], tokens["human_review.json"]]),
             "statistics": json.dumps([artifact_token(run_dir / "timings.jsonl"), manifest.get("status")]),
         }
@@ -178,6 +184,7 @@ def workspace_data(run_dir: Path, since: dict[str, str] | None = None) -> dict[s
                     document_list.append({"id": f"saved-{len(document_list)}", "filename": filename, "source_type": chunk.get("source_type"), "available": False, "url": None})
             payload["reader"] = {
                 "source": source, "translated": read_json(run_dir / "translated.json") if tokens["translated.json"] else {},
+                "review_translations": read_json(run_dir / "review_translations.json") if tokens["review_translations.json"] else {},
                 "source_previous": bool(tokens["source.json"] and not valid["source.json"]),
                 "translation_previous": bool(tokens["translated.json"] and not valid["translated.json"]),
                 "documents": document_list,

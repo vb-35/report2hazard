@@ -78,7 +78,7 @@
 <fieldset id="localization-fields" {% if state.busy or manifest.status != 'approved' %}disabled{% endif %}>
 <label>Spatial package JSON<input name="package" required value="{{ settings.package or '' }}" placeholder="C:\GIS\area\package.json"></label>
 <label class="checkbox"><input type="checkbox" name="resume" {% if existing %}checked{% endif %}>Resume saved localization (requires unchanged inputs and settings)</label>
-{% if test %}<label class="checkbox"><input type="checkbox" name="translate" {% if settings.translate is not defined or settings.translate %}checked{% endif %}>Translate the report text to English if it is not translated yet</label>{% endif %}
+{% if test %}<label class="checkbox"><input type="checkbox" name="translate" {% if settings.translate %}checked{% endif %}>Translate the report text to English first (optional; default reads original language directly)</label>{% endif %}
 {% include "_localization_options.html" %}
 <button type="submit">{{ 'Start again' if existing else 'Start localization' }}</button>
 </fieldset>

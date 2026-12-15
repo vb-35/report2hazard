@@ -13,6 +13,7 @@ from typing import Any
 from .agents import (
     classification_agent,
     discover_inputs,
+    passthrough_translation,
     review_agent,
     segment_agent,
     source_agent,
@@ -108,6 +109,8 @@ def build_manifest(
         "model": config.llm.model,
         "configuration": {
             **language_settings(config),
+            "pre_translate": config.pre_translate,
+            "glossary_in_prompts": config.glossary_in_prompts,
             "batch_max_chars": config.batch_max_chars,
             "max_correction_rounds": config.max_correction_rounds,
             "llm_provider": config.llm.provider,
@@ -358,10 +361,17 @@ def correct_until_terminal(
         issues = evaluation["issues"]
         translation_issues = [item for item in issues if item["stage"] == "translation"]
         segmentation_issues = [item for item in issues if item["stage"] == "segmentation"]
+        allow_translation_rerun = bool(
+            translation_issues
+            and (
+                config.pre_translate
+                or any(item.get("code") == "human_requested_correction" for item in translation_issues)
+            )
+        )
         before_ids = [item["segment"] for item in segments["segments"]]
         previous_source = bilingual_source
         previous_answer = classified
-        if translation_issues:
+        if allow_translation_rerun:
             stages_rerun = ["translation", "segmentation", "categorization"]
             set_stage(artifact_dir, manifest, "translation", progress=35)
             bilingual_source = translation_agent(
@@ -375,7 +385,7 @@ def correct_until_terminal(
             )
             record_translation_outcome(manifest, bilingual_source)
             write_json(artifact_dir / "translated.json", bilingual_source)
-        elif segmentation_issues:
+        elif translation_issues or segmentation_issues:
             stages_rerun = ["segmentation", "categorization"]
         else:
             stages_rerun = ["categorization"]
@@ -536,8 +546,11 @@ def execute_run(
         set_stage(run_dir, manifest, active_stage, progress=20)
         if "translated" in saved:
             translated = saved["translated"]
-        else:
+        elif config.pre_translate:
             translated = translation_agent(llm_client, source, config=config)
+            write_json(run_dir / "translated.json", translated)
+        else:
+            translated = passthrough_translation(source, config=config)
             write_json(run_dir / "translated.json", translated)
         record_translation_outcome(manifest, translated)
 

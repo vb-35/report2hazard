@@ -40,6 +40,10 @@ def parser() -> argparse.ArgumentParser:
     run = subcommands.add_parser("run", help="run through whole-report self-evaluation")
     run.add_argument("input_dir")
     run.add_argument("output_dir", nargs="?", default="results")
+    run.add_argument(
+        "--pre-translate", action="store_true",
+        help="translate non-English reports to English before extraction (default: direct original-language extraction with glossary)",
+    )
     add_model_options(run)
     resume = subcommands.add_parser(
         "resume", help="continue a failed or interrupted run from its last saved stage, with the run's provider and model")
@@ -118,7 +122,11 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(str(exc), file=sys.stderr)
             return 2
-        config = replace(DEFAULT_CONFIG, llm=llm)
+        config = replace(
+            DEFAULT_CONFIG,
+            llm=llm,
+            **({"pre_translate": bool(getattr(args, "pre_translate", False))} if args.command == "run" else {}),
+        )
     if args.command == "analyze-image":
         from .vision import analyze_image
 

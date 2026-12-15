@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import DEFAULT_CONFIG, PipelineConfig, effective_concurrency
-from ..core import read_json, run_lock, worker_marker, write_json
+from ..core import normalize_text, read_json, run_lock, worker_marker, write_json
 from ..errors import PipelineError
 
 FRAME_PROMPT = """
@@ -828,8 +828,17 @@ class Localizer:
 
     def _page_view(self, numbers, chars=6000):
         by = {p["pdf_page"]: p for p in self.pages}
-        return [dict(page=n, printed_page=by[n]["printed_page"], english=(by[n].get("translated_text") or by[n]["text"])[:chars],
-                     original=by[n]["text"][:chars]) for n in numbers if n in by]
+        view = []
+        for n in numbers:
+            if n not in by:
+                continue
+            page = by[n]
+            item = dict(page=n, printed_page=page["printed_page"], original=page["text"][:chars])
+            translated = (page.get("translated_text") or "").strip()
+            if translated and normalize_text(translated) != normalize_text(page["text"]):
+                item["english"] = translated[:chars]
+            view.append(item)
+        return view
 
     def _verify_quote(self, page, text, *, fix_quote: dict | None = None) -> str | None:
         from segment_mapping.report import closest_passage, resolve_quote
@@ -867,7 +876,9 @@ class Localizer:
                     for s in self.run.segments]
         batches, cur, size = [], [], 0
         for page in self.pages:
-            n = len(page.get("translated_text") or "") + len(page["text"])
+            tr = (page.get("translated_text") or "").strip()
+            has_distinct_tr = bool(tr and normalize_text(tr) != normalize_text(page["text"]))
+            n = len(page["text"]) + (len(tr) if has_distinct_tr else 0)
             if cur and size + n > batch_chars:
                 batches.append(cur)
                 cur, size = [], 0

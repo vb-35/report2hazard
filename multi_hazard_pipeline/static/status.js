@@ -261,7 +261,41 @@
     $('#text-reader').hidden = mode === 'pdf';
     $('#pdf-reader').hidden = mode !== 'pdf' || doc?.source_type !== 'pdf' || !doc.available;
     const skipped = reader.translated?.language_analysis?.decision === 'skip_translation' || state.manifest.stages?.translation === 'skipped';
-    $('#reader-state').textContent = (reader.source_previous ? 'Extracted text belongs to the previous revision. ' : '') + (reader.translation_previous ? 'Translation belongs to the previous revision. ' : '') + (!doc?.available ? 'Original source file unavailable. Saved extracted text remains accessible. ' : '') + (mode === 'pdf' ? doc?.source_type !== 'pdf' ? 'This document has no PDF view. Use Original extracted text.' : 'Original document layout. Page navigation is separate from quote highlighting in extracted text.' : skipped ? 'Translation skipped; text passes through unchanged. No generated translation.' : !reader.translated?.chunks?.length ? 'Translation pending or unavailable.' : 'Original and translated passages are linked by chunk identity.');
+    const reviewTr = reader.review_translations?.chunks || {};
+    const translateBtn = $('#translate-review');
+    const docChunks = (reader.source?.chunks || []).filter(chunk => (chunk.filename || chunk.file) === doc?.filename);
+    const hasPipelineTr = chunk => {
+      const m = (reader.translated?.chunks || []).find(item => item.chunk_id === chunk.chunk_id);
+      const applied = reader.translated?.language_analysis?.chunks?.[chunk.chunk_id]?.translation_applied;
+      return Boolean(m && !skipped && applied !== false && m.source_language !== 'English' && m.translated_text && m.translated_text !== chunk.text);
+    };
+    const untranslatedIds = docChunks.filter(chunk => !hasPipelineTr(chunk) && !reviewTr[chunk.chunk_id]?.translated_text).map(chunk => chunk.chunk_id);
+    if (translateBtn) {
+      translateBtn.hidden = !docChunks.length || !untranslatedIds.length;
+      if (!translateBtn.disabled) translateBtn.textContent = `Translate for review (${untranslatedIds.length})`;
+      translateBtn.onclick = async () => {
+        if (!root.dataset.translateUrl || !untranslatedIds.length) return;
+        translateBtn.disabled = true;
+        translateBtn.textContent = 'Translating for review…';
+        try {
+          const resp = await fetch(root.dataset.translateUrl, {
+            method: 'POST', headers: {'Content-Type': 'application/json', Accept: 'application/json'},
+            body: JSON.stringify({chunk_ids: untranslatedIds}),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+          state.reader = {...state.reader, review_translations: data.review_translations};
+          if ($('#reader-mode').value === 'original') $('#reader-mode').value = 'compare';
+          renderReader();
+        } catch (err) {
+          $('#reader-state').textContent = `Review translation failed: ${err.message}`;
+        } finally {
+          translateBtn.disabled = false;
+        }
+      };
+    }
+    const hasAnyReviewTr = Object.keys(reviewTr).length > 0;
+    $('#reader-state').textContent = (reader.source_previous ? 'Extracted text belongs to the previous revision. ' : '') + (reader.translation_previous ? 'Translation belongs to the previous revision. ' : '') + (!doc?.available ? 'Original source file unavailable. Saved extracted text remains accessible. ' : '') + (mode === 'pdf' ? doc?.source_type !== 'pdf' ? 'This document has no PDF view. Use Original extracted text.' : 'Original document layout. Page navigation is separate from quote highlighting in extracted text.' : skipped ? (hasAnyReviewTr ? 'Extraction used original-language text directly. On-demand review translations are shown below and were not fed to extraction.' : 'Extraction used original-language text directly. Click "Translate for review" to generate an on-demand English helper.') : !reader.translated?.chunks?.length ? 'Translation pending or unavailable.' : 'Original and translated passages are linked by chunk identity.');
     renderCitationStatus();
     if (mode === 'pdf' && doc?.source_type === 'pdf' && doc.available) {
       const page = evidence?.provenance?.filename === doc.filename ? evidence?.provenance?.page : null;
@@ -299,9 +333,40 @@
       if (mode === 'translation' || mode === 'compare') {
         const translation = node('div', null, active ? 'translated-context' : '');
         const match = translated.get(chunk.chunk_id);
+        const revMatch = reviewTr[chunk.chunk_id];
         const applied = reader.translated?.language_analysis?.chunks?.[chunk.chunk_id]?.translation_applied;
-        const unchanged = skipped || applied === false || (match && (match.source_language === 'English' || match.translated_text === chunk.text));
-        translation.append(node('strong', active ? 'Corresponding translated passage' : 'Translation'), node('p', !match ? 'No corresponding translation available.' : unchanged ? 'Unchanged source passage · No generated translation.' : 'Chunk-level translation · Exact quotation alignment unavailable.', 'hint'), node('p', match?.translated_text || '', 'source-text'));
+        const pipelineUnchanged = skipped || applied === false || (match && (match.source_language === 'English' || match.translated_text === chunk.text));
+        if (revMatch?.translated_text) {
+          translation.append(
+            node('strong', active ? 'Corresponding review translation' : 'Review translation'),
+            node('p', revMatch.translation_applied === false ? 'Original English passage · No translation needed.' : 'Review-only English translation (not fed to extraction).', 'hint'),
+            node('p', revMatch.translated_text, 'source-text'),
+          );
+        } else {
+          translation.append(
+            node('strong', active ? 'Corresponding translated passage' : 'Translation'),
+            node('p', !match ? 'No corresponding translation available.' : pipelineUnchanged ? 'Original-language passthrough · Click below to translate this passage for review.' : 'Chunk-level translation · Exact quotation alignment unavailable.', 'hint'),
+            node('p', pipelineUnchanged ? '' : (match?.translated_text || ''), 'source-text'),
+          );
+          if ((!match || pipelineUnchanged) && root.dataset.translateUrl) {
+            const btn = button('Translate passage', async () => {
+              btn.disabled = true; btn.textContent = 'Translating…';
+              try {
+                const resp = await fetch(root.dataset.translateUrl, {
+                  method: 'POST', headers: {'Content-Type': 'application/json', Accept: 'application/json'},
+                  body: JSON.stringify({chunk_ids: [chunk.chunk_id]}),
+                });
+                const data = await resp.json();
+                if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+                state.reader = {...state.reader, review_translations: data.review_translations};
+                renderReader();
+              } catch (err) {
+                btn.disabled = false; btn.textContent = `Retry (${err.message})`;
+              }
+            });
+            translation.append(btn);
+          }
+        }
         pair.append(translation);
       }
       passage.append(pair); return passage;

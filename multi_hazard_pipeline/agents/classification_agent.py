@@ -171,9 +171,26 @@ def classification_agent(
         segments_data = segment_payload(requested_segments)
         source_section = {}
 
+    glossary_terms: list[dict[str, str]] = []
+    system_prompt = _classification_prompt(config)
+    if config.glossary_in_prompts and source is not None:
+        from .translation_agent import GLOSSARY_PROMPT_GUIDANCE, glossary_for_chunks
+
+        context_chunks = (
+            source.get("chunks", [])
+            if review_issues
+            else [chunk for chunk in source.get("chunks", []) if chunk["chunk_id"] in {
+                citation["chunk_id"] for item in requested_segments for citation in item["evidence"]
+            }]
+        )
+        glossary_terms = glossary_for_chunks(context_chunks, source)
+        if glossary_terms:
+            system_prompt = system_prompt + "\n\n" + GLOSSARY_PROMPT_GUIDANCE
+
     payload = client.complete_json(
-        system_prompt=_classification_prompt(config),
+        system_prompt=system_prompt,
         user_payload={
+            **({"terminology_mappings": glossary_terms} if glossary_terms else {}),
             "segments": segments_data,
             "requested_segment_ids": requested,
             **correction,

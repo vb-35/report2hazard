@@ -17,12 +17,14 @@ from werkzeug.utils import secure_filename
 
 from .config import (DEFAULT_CONFIG, default_provider as live_default, EFFORT_LEVELS, PROVIDERS, PipelineConfig, llm_from_choices, provider_status,
                      resolve_provider)
-from .core import bounded_filename, display_path, read_json, resolve_path, run_lock, worker_alive, worker_marker
+from .core import bounded_filename, display_path, read_json, resolve_path, run_lock, worker_alive, worker_marker, write_json
 from .errors import PipelineError
 from .human_review import apply_candidate_edits, approve_run, reject_run, request_correction
+from .language import recorded_language_config
 from .llm import ChatClient
 from .pipeline import create_run, execute_run, invalidate_results, new_run_id, save_manifest, utc_now
 from .agents.source_agent import discover_inputs
+from .agents.translation_agent import translate_chunks_for_review
 from .splitter import SeparationReviewRequired, split_event_reports
 from .provided_localization import is_provided
 from .workspace import timing_statistics, workspace_data
@@ -744,6 +746,39 @@ def create_app(
             return response
         except (ValueError, OSError, RuntimeError):
             return jsonify(error="Saved results are temporarily unavailable; retrying."), 503
+
+    @app.post("/runs/<run_id>/translate-review")
+    def translate_review(run_id: str):
+        run_dir = _run_dir(app, run_id)
+        source_path = run_dir / "source.json"
+        if not source_path.is_file():
+            return jsonify(error="Source text is not available yet for this run."), 409
+        body = request.get_json(silent=True) or {}
+        chunk_ids = body.get("chunk_ids")
+        if chunk_ids is not None and (not isinstance(chunk_ids, list) or not all(isinstance(cid, str) for cid in chunk_ids)):
+            return jsonify(error="chunk_ids must be a list of chunk ID strings."), 400
+        try:
+            manifest = read_json(run_dir / "manifest.json")
+            source = read_json(source_path)
+            if (run_dir / "translated.json").is_file():
+                saved_translated = read_json(run_dir / "translated.json")
+                if saved_translated.get("language_analysis"):
+                    source["language_analysis"] = saved_translated["language_analysis"]
+            review_path = run_dir / "review_translations.json"
+            existing = read_json(review_path) if review_path.is_file() else None
+            run_cfg = recorded_language_config(config, manifest)
+            client = app.config.get("REVIEW_TRANSLATION_CLIENT") or ChatClient.from_config(run_cfg.llm)
+            if isinstance(client, ChatClient):
+                client = replace(client, timing_path=run_dir / "timings.jsonl")
+            result = translate_chunks_for_review(
+                client, source, chunk_ids=chunk_ids, existing=existing, config=run_cfg,
+            )
+            write_json(review_path, result)
+            return jsonify({"ok": True, "review_translations": result})
+        except (PipelineError, ValueError) as exc:
+            return jsonify(error=str(exc)), 409
+        except OSError as exc:
+            return jsonify(error=f"Review translation failed: {exc}"), 500
 
     @app.get("/runs/<run_id>/source/<document_id>")
     def source_file(run_id: str, document_id: str):

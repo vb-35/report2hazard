@@ -264,14 +264,63 @@ def check_pipeline_and_exports(root, inputs):
     german_inputs = root / "german"
     german_inputs.mkdir()
     (german_inputs / "Murgang.txt").write_text("Ein Murgang erreichte den Bach; eine Hangmure blieb am Hang.", encoding="utf-8")
-    german_run = pipeline.run_pipeline(german_inputs, root / "translated-runs", client=SmokeClient())
+
+    # Default direct original-language mode: skips upstream translation, injects filtered domain glossary in prompts.
+    direct_client = SmokeClient()
+    german_direct = pipeline.run_pipeline(german_inputs, root / "direct-runs", client=direct_client)
+    assert german_direct["status"] == "awaiting_human_review", german_direct.get("errors")
+    assert german_direct["stages"]["translation"] == "skipped"
+    assert [name for name, _ in direct_client.calls] == [
+        "causal_segments", "classified_segments", "whole_report_evaluation",
+    ]
+    seg_glossary = direct_client.calls[0][1].get("terminology_mappings", [])
+    assert any(entry.get("German") == "Murgang" for entry in seg_glossary)
+    assert any(entry.get("German") == "Hangmure" for entry in seg_glossary)
+    assert all("translated_text" not in chunk for chunk in direct_client.calls[0][1]["chunks"])
+    assert direct_client.calls[1][1].get("terminology_mappings")
+    assert direct_client.calls[2][1].get("terminology_mappings")
+    direct_dir = Path(german_direct["artifact_dir"])
+    direct_source = read_json(direct_dir / "source.json")
+    direct_translated = read_json(direct_dir / "translated.json")
+    assert direct_translated["chunks"][0]["translated_text"] == direct_source["chunks"][0]["text"]
+    assert read_json(direct_dir / "candidate_report.json")["rows"][0]["evidence"][0]["chunk_id"] == direct_source["chunks"][0]["chunk_id"]
+
+    # On-demand human-review translation translates chunks without mutating extraction/candidate artifacts.
+    review_app = web.create_app(root / "direct-runs")
+    review_app.config["REVIEW_TRANSLATION_CLIENT"] = SmokeClient()
+    web_client = review_app.test_client()
+    before_cand = read_json(direct_dir / "candidate_report.json")
+    resp = web_client.post(f"/runs/{german_direct['run_id']}/translate-review", json={})
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    body = resp.get_json()
+    cid = direct_source["chunks"][0]["chunk_id"]
+    assert body["review_translations"]["chunks"][cid]["translated_text"] == "A debris flow reached the torrent."
+    assert read_json(direct_dir / "candidate_report.json") == before_cand
+    ws_resp = web_client.get(f"/runs/{german_direct['run_id']}/workspace").get_json()
+    assert ws_resp["reader"]["review_translations"]["chunks"][cid]["translated_text"] == "A debris flow reached the torrent."
+
+    # Opt-in pre-translation mode retains legacy upstream translation_agent behavior.
+    pre_cfg = replace(DEFAULT_CONFIG, pre_translate=True)
+    german_run = pipeline.run_pipeline(german_inputs, root / "translated-runs", config=pre_cfg, client=SmokeClient())
     assert german_run["status"] == "awaiting_human_review", german_run.get("errors")
+    assert german_run["stages"]["translation"] == "completed"
     german_dir = Path(german_run["artifact_dir"])
     german_source = read_json(german_dir / "source.json")
     german_translated = read_json(german_dir / "translated.json")
     assert all(german_translated["chunks"][0][key] == value for key, value in german_source["chunks"][0].items())
     assert german_translated["chunks"][0]["translated_text"] == "A debris flow reached the torrent."
     assert read_json(german_dir / "candidate_report.json")["rows"][0]["evidence"][0]["chunk_id"] == german_source["chunks"][0]["chunk_id"]
+
+    # Localization _page_view omits duplicate 'english' key when translated_text matches original text.
+    from multi_hazard_pipeline.agents.localization_agent import Localizer
+    stub = object.__new__(Localizer)
+    stub.pages = [
+        {"pdf_page": 1, "printed_page": "1", "text": "Ein Murgang.", "translated_text": "Ein Murgang."},
+        {"pdf_page": 2, "printed_page": "2", "text": "Ein Murgang.", "translated_text": "A debris flow."},
+    ]
+    pv = stub._page_view([1, 2])
+    assert "english" not in pv[0] and pv[0]["original"] == "Ein Murgang."
+    assert pv[1]["english"] == "A debris flow." and pv[1]["original"] == "Ein Murgang."
     assert not (run / "final_rows.json").exists() and not (run / "final_rows.csv").exists()
     invalid = {"segments": deepcopy(candidate["rows"])}
     invalid["segments"][0]["evidence"][0]["quote"] = "Invented source evidence"

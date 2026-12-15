@@ -4,7 +4,7 @@ import json
 from copy import deepcopy
 from typing import Any
 
-from .core import model_text
+from .core import model_text, normalize_text
 from .schemas import IMMUTABLE_SEGMENT_FIELDS
 
 
@@ -30,7 +30,7 @@ def model_payload(value: Any) -> Any:
 
 def text_payload(chunk: dict[str, Any]) -> dict[str, str]:
     result = {"text": chunk["text"]}
-    if "translated_text" in chunk and chunk["translated_text"] != chunk["text"]:
+    if "translated_text" in chunk and normalize_text(chunk["translated_text"]) != normalize_text(chunk["text"]):
         result["translated_text"] = chunk["translated_text"]
     return result
 

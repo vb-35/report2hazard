@@ -11,7 +11,7 @@ from typing import Any
 from ..config import DEFAULT_CONFIG, PipelineConfig, effective_concurrency
 from ..core import normalize_text
 from ..errors import PipelineError
-from ..language import analyze_language
+from ..language import analyze_language, direct_language_analysis
 from ..llm import ChatClient
 from ..payloads import affected_segment_ids, correction_payload, resolve_chunk_ids, source_payload
 from ..schemas import SOURCE_LANGUAGE_LABELS, SUPPORTED_SOURCE_LANGUAGES, translation_response_schema
@@ -20,6 +20,13 @@ from .segment_agent import batch_chunks
 
 GLOSSARY_PATH = (
     Path(__file__).resolve().parents[2] / "Translation resources" / "multi_hazard_keywords.csv"
+)
+
+GLOSSARY_PROMPT_GUIDANCE = (
+    "Use the supplied terminology_mappings as contextual guidance when interpreting non-English hazard "
+    "terminology into English, not as mechanical string replacement. Select the English term matching "
+    "the source meaning and preserve distinctions such as German Murgang (debris flow) versus Hangmure "
+    "(slope debris flow)."
 )
 
 TRANSLATION_PROMPT = """
@@ -359,3 +366,175 @@ def translation_agent(
             analysis["chunks"][chunk["chunk_id"]]["translation_applied"] = True
     validate_translated_source(translated, source)
     return translated
+
+
+def glossary_for_chunks(
+    chunks: list[dict[str, Any]],
+    source: dict[str, Any] | None = None,
+) -> list[dict[str, str]]:
+    """Return filtered non-English domain glossary entries relevant to direct original-language chunks."""
+    if not chunks:
+        return []
+    # Skip prompt glossary injection when upstream translation already produced English text for these chunks.
+    if any("translated_text" in chunk and normalize_text(chunk["translated_text"]) != normalize_text(chunk["text"])
+           for chunk in chunks):
+        return []
+    analysis_chunks = (source or {}).get("language_analysis", {}).get("chunks", {})
+    non_english = set(SUPPORTED_SOURCE_LANGUAGES[1:])
+    languages: set[str] = set()
+    has_unresolved = False
+    for chunk in chunks:
+        detail = analysis_chunks.get(chunk.get("chunk_id", ""))
+        if detail:
+            languages.update(lang for lang in detail.get("languages", ()) if lang in non_english)
+            if detail.get("unresolved_count") and detail.get("source_language") != "English":
+                has_unresolved = True
+        else:
+            lang = chunk.get("source_language")
+            if lang in non_english:
+                languages.add(lang)
+            elif lang in {"Mixed", "Unknown"}:
+                has_unresolved = True
+    if not languages:
+        if not has_unresolved:
+            return []
+        languages = set(non_english)
+    batch_text = " ".join(chunk.get("text", "") for chunk in chunks)
+    projected = project_glossary(load_translation_glossary(), languages)
+    if not projected:
+        return []
+    folded_batch = _fold_glossary_text(batch_text)
+    if not folded_batch.strip():
+        return []
+    batch_words = set(re.findall(r"[a-z]+", folded_batch))
+    # Only inject glossary when at least one non-English domain entry matches (or non-English language was detected).
+    if has_unresolved and not any(_glossary_row_matches(row, folded_batch, batch_words, languages) for row in projected):
+        return []
+    return filter_glossary_for_batch(projected, batch_text, languages, include_core_fallback=has_unresolved)
+
+
+def passthrough_translation(
+    source: dict[str, Any],
+    *,
+    config: PipelineConfig = DEFAULT_CONFIG,
+) -> dict[str, Any]:
+    """Create a passthrough translated.json without calling an LLM (direct original-language mode)."""
+    analysis = direct_language_analysis(source, config)
+    translated = deepcopy(source)
+    translated["language_analysis"] = analysis
+    for chunk in translated["chunks"]:
+        detail = analysis["chunks"][chunk["chunk_id"]]
+        chunk["source_language"] = detail["source_language"]
+        chunk["translated_text"] = normalize_text(chunk["text"])
+    validate_translated_source(translated, source)
+    return translated
+
+
+def translate_chunks_for_review(
+    client: ChatClient,
+    source: dict[str, Any],
+    *,
+    chunk_ids: list[str] | None = None,
+    existing: dict[str, Any] | None = None,
+    config: PipelineConfig = DEFAULT_CONFIG,
+) -> dict[str, Any]:
+    """On-demand glossary-assisted translation strictly for human review (never mutates extraction artifacts)."""
+    source_chunks = source.get("chunks", [])
+    by_id = {chunk["chunk_id"]: chunk for chunk in source_chunks}
+    target_ids = list(by_id) if chunk_ids is None else [cid for cid in dict.fromkeys(chunk_ids) if cid in by_id]
+    if not target_ids:
+        raise PipelineError("No matching source chunks selected for review translation.")
+
+    cached: dict[str, dict[str, Any]] = {}
+    if isinstance(existing, dict) and isinstance(existing.get("chunks"), dict):
+        cached = deepcopy(existing["chunks"])
+
+    analysis = source.get("language_analysis") or direct_language_analysis(source, config)
+    pending: list[dict[str, Any]] = []
+    for cid in target_ids:
+        if cid in cached and cached[cid].get("translated_text"):
+            continue
+        chunk = by_id[cid]
+        detail = analysis.get("chunks", {}).get(cid, {})
+        lang = detail.get("source_language", chunk.get("source_language", "Unknown"))
+        alpha = detail.get("total_alphabetic_count", sum(ch.isalpha() for ch in chunk["text"]))
+        if not alpha or lang == "English":
+            cached[cid] = {
+                "chunk_id": cid,
+                "source_language": "English" if lang == "English" else lang,
+                "translated_text": normalize_text(chunk["text"]),
+                "translation_applied": False,
+            }
+            continue
+        pending.append(chunk)
+
+    if pending:
+        glossary = load_translation_glossary()
+        batch_limit = max(5000, min(16000, config.batch_max_chars))
+        batches = batch_chunks(pending, batch_limit)
+
+        def _translate_review_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
+            projected, references = source_payload(batch)
+            languages: set[str] = set()
+            has_unresolved = False
+            for item, chunk in zip(projected["chunks"], batch, strict=True):
+                detail = analysis.get("chunks", {}).get(chunk["chunk_id"], {})
+                item.update(
+                    source_language=detail.get("source_language", "Unknown"),
+                    languages=detail.get("languages", []),
+                )
+                languages.update(lang for lang in detail.get("languages", ()) if lang in SUPPORTED_SOURCE_LANGUAGES[1:])
+                if detail.get("unresolved_count") or not detail.get("languages"):
+                    has_unresolved = True
+            if not languages or has_unresolved:
+                languages.update(SUPPORTED_SOURCE_LANGUAGES[1:])
+            batch_text = " ".join(chunk["text"] for chunk in batch)
+            terminology = filter_glossary_for_batch(
+                project_glossary(glossary, languages),
+                batch_text,
+                languages,
+                include_core_fallback=has_unresolved,
+            )
+
+            def validate(payload: Any) -> None:
+                resolved = resolve_chunk_ids(payload, references, translations=True)
+                validate_translation_results(resolved, {"chunks": batch})
+
+            payload = client.complete_json(
+                system_prompt=TRANSLATION_PROMPT,
+                user_payload={**projected, "terminology_mappings": terminology, "correction_instruction": None},
+                validate=validate,
+                response_schema=translation_response_schema(),
+            )
+            validate(payload)
+            return resolve_chunk_ids(payload, references, translations=True)
+
+        workers = min(len(batches), effective_concurrency(config, client)) if len(batches) > 1 else 1
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = [executor.submit(_translate_review_batch, batch) for batch in batches]
+                try:
+                    batch_results = [future.result() for future in futures]
+                except BaseException:
+                    for future in futures:
+                        future.cancel()
+                    raise
+        else:
+            batch_results = [_translate_review_batch(batch) for batch in batches]
+
+        for payload in batch_results:
+            for item in payload["translations"]:
+                cid = normalize_text(item["chunk_id"])
+                translated_text = normalize_text(item["translated_text"])
+                cached[cid] = {
+                    "chunk_id": cid,
+                    "source_language": item["source_language"],
+                    "translated_text": translated_text,
+                    "translation_applied": translated_text != normalize_text(by_id[cid]["text"]),
+                }
+
+    return {
+        "doc_id": source.get("doc_id", ""),
+        "mode": "review_only",
+        "chunks": cached,
+    }

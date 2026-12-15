@@ -195,6 +195,13 @@ and what is missing. Suggest a replacement only when supported; otherwise reques
 Do not flag a supported uncertainty label merely for being nonspecific. Keep summary/messages concise; omit deliberation.
 """.strip() + "\n\n" + EVENT_STAGE_RULES + "\n\n" + TAXONOMY_DECISION_RULES
     projected, references = source_payload(source.get("chunks", []), language_prompt_context(source))
+    glossary_terms: list[dict[str, str]] = []
+    if config.glossary_in_prompts:
+        from .translation_agent import GLOSSARY_PROMPT_GUIDANCE, glossary_for_chunks
+
+        glossary_terms = glossary_for_chunks(source.get("chunks", []), source)
+        if glossary_terms:
+            system_prompt = system_prompt + "\n\n" + GLOSSARY_PROMPT_GUIDANCE
 
     def validate(payload: Any) -> None:
         validate_evaluation(payload, {row["segment"] for row in candidate["rows"]})
@@ -202,6 +209,7 @@ Do not flag a supported uncertainty label merely for being nonspecific. Keep sum
     payload = client.complete_json(
         system_prompt=system_prompt,
         user_payload={
+            **({"terminology_mappings": glossary_terms} if glossary_terms else {}),
             "controlled_labels": config.controlled_labels(),
             "candidate_report": {"rows": segment_payload(
                 candidate["rows"], review=True,
