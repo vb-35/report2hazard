@@ -47,8 +47,9 @@
 | Rotlauibach | CH | 11.2 (11/14) | 15.4 (12/13) | 19.1 (9/10) | `claude_agent_28e0347` |
 | Trachtbach | CH | 11.4 (7/8) | 15.5 (5/5) | 19.1 (5/5) | `claude_agent_28e0347` |
 
-## Unlinked Starting Stages & Edge Density (`commit 28e0347`, All 8 Events)
+## Unlinked Starting Stages, Edge Density, & Worked-Example Check (`commit 28e0347`, All 8 Events)
 
 - `qwen_staged_28e0347`: **10** unlinked starts (`6` AT, `4` CH); mean blind causality score **`2.29/4`** (`2.44` AT, `2.03` CH).
 - `claude_staged_28e0347`: **23** unlinked starts (`10` AT, `13` CH); mean blind causality score **`3.03/4`** (`3.30` AT, `2.57` CH).
 - `claude_agent_28e0347`: **10** unlinked starts (`7` AT, `3` CH); mean blind causality score **`3.26/4`** (`2.94` AT, `3.80` CH).
+- **Staged prompt worked-example check (`segment_agent.py:63-75`):** Automated string matching across all `24` commit-`28e0347` candidate runs confirmed **0** occurrences of any of the five *Schnannerbach* worked-example sentences (`0/24` runs); excluding *Schnannerbach* yields the four-event Austrian sensitivity gain (`13.58 → 18.28/20`, `+4.70/20`, `40/50 → 55/60` valid edges).

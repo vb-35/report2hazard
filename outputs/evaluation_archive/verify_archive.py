@@ -80,6 +80,14 @@ def main() -> None:
             "mean20": r2(sum(float(r["blind_total_20"]) for r in sub) / 8),
             "at20": r2(sum(float(r["blind_total_20"]) for r in at_s) / 5),
             "ch20": r2(sum(float(r["blind_total_20"]) for r in ch_s) / 3),
+            "comp": r2(sum(float(r["score_completeness"]) for r in sub) / 8),
+            "caus": r2(sum(float(r["score_causality"]) for r in sub) / 8),
+            "caus_at": r2(sum(float(r["score_causality"]) for r in at_s) / 5),
+            "caus_ch": r2(sum(float(r["score_causality"]) for r in ch_s) / 3),
+            "fb_at": sum(int(r["citation_fallbacks"]) for r in at_s),
+            "fb_ch": sum(int(r["citation_fallbacks"]) for r in ch_s),
+            "pass_n": sum(1 for r in sub if r["status"] == "pass"),
+            "rep": sum(int(r["correction_rounds"]) for r in sub),
             "starts": sum(int(r["starting_stages"]) for r in sub),
             "starts_at": sum(int(r["starting_stages"]) for r in at_s),
             "starts_ch": sum(int(r["starting_stages"]) for r in ch_s),
@@ -93,13 +101,16 @@ def main() -> None:
     assert (dg["segs"], dg["spur"], dg["rec"], dg["rec_at"], dg["rec_ch"]) == (86, 0, 42, 36, 6)
     assert (dg["ev"], dg["et"], dg["ev_at"], dg["et_at"], dg["ev_ch"], dg["et_ch"]) == (68, 90, 41, 55, 27, 35)
     assert (dg["t_ok"], dg["t_mx"], dg["rt_ok"], dg["rt_mx"], dg["qe"], dg["qf"], dg["qt"]) == (224, 258, 69, 126, 277, 278, 278)
-    assert (dg["mean20"], dg["at20"], dg["ch20"]) == (13.99, 14.98, 12.33)
+    assert (dg["fb_at"], dg["fb_ch"], dg["pass_n"], dg["rep"]) == (13, 26, 7, 6)
+    assert (dg["mean20"], dg["at20"], dg["ch20"], dg["comp"], dg["caus"], dg["caus_at"], dg["caus_ch"]) == (13.99, 14.98, 12.33, 2.84, 2.49, 2.65, 2.23)
     assert (dg["starts"], dg["starts_at"], dg["starts_ch"], dg["branch"]) == (11, 7, 4, 18)
-    assert (dr["starts"], dr["starts_at"], dr["starts_ch"]) == (10, 7, 3)
-    assert (pt["starts"], pt["starts_at"], pt["starts_ch"]) == (12, 5, 7)
-    assert (dr["mean20"], dr["at20"], dr["ch20"], dr["spur"], dr["ev"], dr["et"]) == (14.04, 14.02, 14.07, 3, 69, 83)
-    assert (pt["mean20"], pt["at20"], pt["ch20"], pt["spur"], pt["ev"], pt["et"]) == (14.55, 15.44, 13.07, 2, 74, 93)
-    print(f"[OK] Dec 14 translation ablation: tokens {tok_drop:.1f}%, wall {wall_drop:.1f}%, fb {fb_drop:.1f}%, dg={dg['segs']} segs (11 starts, 18 branching) / {dg['ev']}/{dg['et']} edges / quotes {dg['qe']}/{dg['qt']}")
+    assert (dr["starts"], dr["starts_at"], dr["starts_ch"], dr["qe"], dr["qf"], dr["qt"], dr["t_ok"], dr["t_mx"], dr["pass_n"]) == (10, 7, 3, 271, 272, 272, 213, 255, 8)
+    assert (pt["starts"], pt["starts_at"], pt["starts_ch"], pt["qe"], pt["qf"], pt["qt"], pt["t_ok"], pt["t_mx"], pt["pass_n"]) == (12, 5, 7, 337, 337, 337, 250, 291, 8)
+    assert (dr["mean20"], dr["at20"], dr["ch20"], dr["spur"], dr["ev"], dr["et"], dr["comp"], dr["caus"]) == (14.04, 14.02, 14.07, 3, 69, 83, 2.96, 2.83)
+    assert (pt["mean20"], pt["at20"], pt["ch20"], pt["spur"], pt["ev"], pt["et"], pt["comp"], pt["caus"]) == (14.55, 15.44, 13.07, 2, 74, 93, 3.38, 2.71)
+    dg_pass = [r for r in abl if r["arm"] == "direct_glossary" and r["status"] == "pass"]
+    assert (sum(int(r["causal_total"]) - int(r["causal_valid"]) for r in dg_pass), sum(int(r["causal_total"]) for r in dg_pass)) == (20, 80)
+    print(f"[OK] Dec 14 translation ablation: tokens {tok_drop:.1f}%, wall {wall_drop:.1f}%, fb {fb_drop:.1f}%, dg={dg['segs']} segs (11 starts, 18 branching, 20/80 unflagged on 7 pass) / {dg['ev']}/{dg['et']} edges / quotes {dg['qe']}/{dg['qt']}")
 
     bc = read_csv("batch_density_control_dec14_ledger.csv")
     assert len(bc) == 9
@@ -135,22 +146,30 @@ def main() -> None:
             "wins": sum(1 for r in sub if int(r["blind_rank"]) == 1),
             "wall": round(sum(float(r["wall_seconds"]) for r in sub), 1),
             "m20": r2(sum(float(r["blind_total_20"]) for r in sub) / len(sub)),
+            "mcomp": r2(sum(float(r["score_completeness"]) for r in sub) / len(sub)),
             "mcaus": r2(sum(float(r["score_causality"]) for r in sub) / len(sub)),
             "hm": sum(int(r["hm_km_unit_errors"]) for r in sub),
+            "blk": sum(1 for r in sub if r["status"] == "blocked"),
         }
 
     q_all, cs_all, ca_all = agg("qwen_staged_28e0347"), agg("claude_staged_28e0347"), agg("claude_agent_28e0347")
-    assert (q_all["segs"], q_all["starts"], q_all["rec"], q_all["cv"], q_all["ct"], q_all["tok"], q_all["tmx"], q_all["rt_ok"], q_all["rt_mx"], q_all["qe"], q_all["qf"], q_all["fb"], q_all["wins"], q_all["hm"], q_all["m20"], q_all["mcaus"]) == (93, 10, 45, 74, 93, 225, 279, 72, 135, 256, 258, 27, 0, 0, 12.86, 2.29)
-    assert (cs_all["segs"], cs_all["starts"], cs_all["rec"], cs_all["cv"], cs_all["ct"], cs_all["tok"], cs_all["tmx"], cs_all["rt_ok"], cs_all["rt_mx"], cs_all["qe"], cs_all["fb"], cs_all["rep"], cs_all["wins"], cs_all["hm"], cs_all["m20"], cs_all["mcaus"]) == (98, 23, 45, 97, 103, 282, 294, 61, 135, 393, 1, 14, 3, 0, 17.14, 3.03)
-    assert (ca_all["segs"], ca_all["starts"], ca_all["spur"], ca_all["rec"], ca_all["cv"], ca_all["ct"], ca_all["tok"], ca_all["tmx"], ca_all["rt_ok"], ca_all["rt_mx"], ca_all["qe"], ca_all["fb"], ca_all["wins"], ca_all["m20"], ca_all["mcaus"]) == (78, 10, 1, 44, 76, 90, 227, 234, 65, 132, 284, 0, 5, 17.96, 3.26)
+    assert (q_all["segs"], q_all["starts"], q_all["rec"], q_all["cv"], q_all["ct"], q_all["tok"], q_all["tmx"], q_all["rt_ok"], q_all["rt_mx"], q_all["qe"], q_all["qf"], q_all["qt"], q_all["fb"], q_all["wins"], q_all["hm"], q_all["m20"], q_all["mcomp"], q_all["mcaus"], q_all["blk"]) == (93, 10, 45, 74, 93, 225, 279, 72, 135, 256, 258, 258, 27, 0, 0, 12.86, 2.86, 2.29, 0)
+    assert (cs_all["segs"], cs_all["starts"], cs_all["rec"], cs_all["cv"], cs_all["ct"], cs_all["tok"], cs_all["tmx"], cs_all["rt_ok"], cs_all["rt_mx"], cs_all["qe"], cs_all["qf"], cs_all["qt"], cs_all["fb"], cs_all["rep"], cs_all["wins"], cs_all["hm"], cs_all["m20"], cs_all["mcomp"], cs_all["mcaus"], cs_all["blk"]) == (98, 23, 45, 97, 103, 282, 294, 61, 135, 393, 393, 393, 1, 14, 3, 0, 17.14, 3.25, 3.03, 3)
+    assert (ca_all["segs"], ca_all["starts"], ca_all["spur"], ca_all["rec"], ca_all["cv"], ca_all["ct"], ca_all["tok"], ca_all["tmx"], ca_all["rt_ok"], ca_all["rt_mx"], ca_all["qe"], ca_all["qf"], ca_all["qt"], ca_all["fb"], ca_all["wins"], ca_all["m20"], ca_all["mcomp"], ca_all["mcaus"], ca_all["blk"]) == (78, 10, 1, 44, 76, 90, 227, 234, 65, 132, 284, 284, 284, 0, 5, 17.96, 3.64, 3.26, 0)
+    # Verify Claude Staged beat Qwen Staged on 8/8 events
+    by_ev_arm = {(r["event"], r["arm"]): float(r["blind_total_20"]) for r in b3}
+    events_8 = sorted({r["event"] for r in b3})
+    assert sum(1 for ev in events_8 if by_ev_arm[(ev, "claude_staged_28e0347")] > by_ev_arm[(ev, "qwen_staged_28e0347")]) == 8
+    assert abs((cs_all["wall"] - q_all["wall"]) / q_all["wall"] * 100 - (-34.3)) < 0.1
+    assert abs(q_all["wall"] / ca_all["wall"] - 4.9) < 0.1 and abs(cs_all["wall"] / ca_all["wall"] - 3.2) < 0.1
 
     for ctry, exp in [
-        ("AT", ((47, 60, 13.52, 6, 2.44), (63, 68, 18.02, 10, 3.30), (55, 68, 17.20, 7, 2.94))),
-        ("CH", ((27, 33, 11.77, 4, 2.03), (34, 35, 15.67, 13, 2.57), (21, 22, 19.23, 3, 3.80))),
+        ("AT", ((47, 60, 13.52, 6, 2.44, 38, 141, 177, 4, 0), (63, 68, 18.02, 10, 3.30, 37, 175, 183, 9, 3), (55, 68, 17.20, 7, 2.94, 36, 170, 177, 0, 0))),
+        ("CH", ((27, 33, 11.77, 4, 2.03, 7, 84, 102, 2, 0), (34, 35, 15.67, 13, 2.57, 8, 107, 111, 5, 0), (21, 22, 19.23, 3, 3.80, 8, 57, 57, 0, 0))),
     ]:
         for arm, e in zip(("qwen_staged_28e0347", "claude_staged_28e0347", "claude_agent_28e0347"), exp):
             a = agg(arm, lambda r, c=ctry: r["country"] == c)
-            assert (a["cv"], a["ct"], a["m20"], a["starts"], a["mcaus"]) == e, (ctry, arm, a, e)
+            assert (a["cv"], a["ct"], a["m20"], a["starts"], a["mcaus"], a["rec"], a["tok"], a["tmx"], a["rep"], a["blk"]) == e, (ctry, arm, a, e)
 
     q_at4 = agg("qwen_staged_28e0347", lambda r: r["country"] == "AT" and r["event"] != "Schnannerbach")
     cs_at4 = agg("claude_staged_28e0347", lambda r: r["country"] == "AT" and r["event"] != "Schnannerbach")
@@ -235,6 +254,14 @@ def main() -> None:
     ny_err = sorted(r["part_id"] for r in feats if r["mechanism_supported_in_pdf"] == "narrowed_yes" and r["audit_verdict"] == "substantive_error")
     assert ny_supp == ["15a", "21a", "51a", "70a", "75a", "80a"], ny_supp
     assert ny_err == ["56a", "71a"], ny_err
+    assert sorted(r["part_id"] for r in ext_s) == ["10a", "47a", "5a"]
+    assert (sum(1 for r in unmech if r["country"] == "AT"), sum(1 for r in unmech if r["country"] == "CH")) == (6, 5)
+    gtypes = Counter("Poly" if "Polygon" in r["geometry_type"] else r["geometry_type"] for r in feats)
+    assert dict(gtypes) == {"Point": 22, "LineString": 20, "Poly": 25}, gtypes
+    by_pid = {r["part_id"]: r for r in feats}
+    assert by_pid["51a"]["audit_verdict"] == "source_supported" and by_pid["51a"]["location_confidence"] == "medium"
+    assert by_pid["63a"]["audit_verdict"] == "substantive_error" and by_pid["63a"]["location_confidence"] == "high"
+    assert all(r["primary_error_class"] == "overbroad_or_unsupported" for r in errs if r["country"] == "CH")
 
     sev = read_csv("spatial_event_summary.csv")
     assert len(sev) == 8
