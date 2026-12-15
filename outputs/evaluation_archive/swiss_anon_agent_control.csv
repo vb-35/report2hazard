@@ -1,0 +1,7 @@
+event,condition,doc_id,segments_input_tsv_present,status,total_segments,target_catchment_segments,off_target_or_general_segments,edges,exact_quotes,total_quotes,pdf_opened_directly
+Glyssibach,named_folder,glyssibach,yes_unread,pass_tier1,6,5,1,7,19,19,no
+Glyssibach,anonymized_folder,case_1,no,pass_tier1,14,4,10,20,46,46,no
+Rotlauibach,named_folder,rotlauibach,yes_unread,pass_tier1,8,4,4,10,17,17,no
+Rotlauibach,anonymized_folder,case_2,no,pass_tier1,8,6,2,8,17,17,attempted_failed
+Trachtbach,named_folder,trachtbach,yes_unread,pass_tier1,5,4,1,5,12,12,attempted_failed
+Trachtbach,anonymized_folder,case_3,no,pass_tier1,12,2,10,14,34,34,no

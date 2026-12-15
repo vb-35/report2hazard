@@ -1,0 +1,81 @@
+event,country,seg_id,evidenced_in_pdf,ref_generalized_category,ref_interaction_type,ref_sediment_transport_phase,eligibility_note
+Seigesbach,AT,1,yes,Unstable pre-event conditions,Process-topography,Dysconnectivity,Core process documented for target event in supplied PDF.
+Seigesbach,AT,2,yes,Triggering event,Process-topography,Dysconnectivity,Core process documented for target event in supplied PDF.
+Seigesbach,AT,3,yes,Sediment surge,Process-topography,Transportation,Core process documented for target event in supplied PDF.
+Seigesbach,AT,4,yes,Sediment surge,Process-topography,Transportation,Core process documented for target event in supplied PDF.
+Seigesbach,AT,5,yes,Changes in geomorphology,Process-topography,Deposition,Core process documented for target event in supplied PDF.
+Seigesbach,AT,6,yes,Material mobilization,Process-topography,Erosion,Core process documented for target event in supplied PDF.
+Seigesbach,AT,7,yes,Alteration of channel dynamics,Process-topography,Transportation,Core process documented for target event in supplied PDF.
+Seigesbach,AT,8,yes,Impact on permanent or temporary infrastructure,Process-structure,Transportation,Core process documented for target event in supplied PDF.
+Seigesbach,AT,9,no,Post-event redistribution,Process-topography,Deposition,Absent: no suspended-sediment post-event valley-bottom deposit documented in IAN 175.
+Schallerbach,AT,10,yes,Triggering Event,Process-topography,Erosion,Core process documented for target event in supplied PDF.
+Schallerbach,AT,11,yes,Material Mobilization,Process-topography,Erosion,Core process documented for target event in supplied PDF.
+Schallerbach,AT,12,yes,Material Mobilization,Process-process,Transportation,Core process documented for target event in supplied PDF.
+Schallerbach,AT,13,yes,Favourable Topography,Process-topography,Transportation,Core process documented for target event in supplied PDF.
+Schallerbach,AT,14,yes,Negative Impact on permanent or temporary infrastructure,Process-structure,Deposition,Core process documented for target event in supplied PDF.
+Schallerbach,AT,15,no,Alteration of channel dynamics,Process-topography,Deposition,Contradicted: p. 5 reports harmless outflow through check-dam outlet; p. 15 states no jams/blockages.
+Schallerbach,AT,16,yes,Positive Impact on permanent or temporary infrastructure,Process-structure,Transportation,Core process documented for target event in supplied PDF.
+Schallerbach,AT,17,yes,Alteration of channel dynamics,Process-topography,Transportation,Core process documented for target event in supplied PDF.
+Schallerbach,AT,18,yes,Positive Impact on permanent or temporary infrastructure,Process-structure,Transportation,Core process documented for target event in supplied PDF.
+Schallerbach,AT,19,yes,Negative Impact on permanent or temporary infrastructure,Process-structure,Dysconnectivity,Core process documented for target event in supplied PDF.
+Schallerbach,AT,20,yes,Changes in Geomorphology,Process-topography,Deposition,Core process documented for target event in supplied PDF.
+Schnannerbach,AT,21,no,Unstable pre-event conditions,Process-process,Transportation,"Absent: no prior landslide deposits stated (only scree slopes, moraine, pre-silted check dams)."
+Schnannerbach,AT,22,yes,Triggering Event,Process-topography,Erosion,Core process documented for target event in supplied PDF.
+Schnannerbach,AT,23,yes,Material Mobilization,Process-process,Transportation,Core process documented for target event in supplied PDF.
+Schnannerbach,AT,24,no,Favourable Topography,Process-topography,Transportation,Absent: 200 m canyon noted geographically only; no claim of amplified erosion/transport.
+Schnannerbach,AT,25,no,Positive Impact on permanent or temporary infrastructure,Process-structure,Transportation,Contradicted: PDF states no typical debris flow and low retention-basin utilisation via horizontal orifices (Dolen).
+Schnannerbach,AT,26,yes,Changes in geomorphology,Process-topography,Deposition,Core process documented for target event in supplied PDF.
+Schnannerbach,AT,27,yes,Negative Impact on permanent or temporary infrastructure,Process-structure,Dysconnectivity,Core process documented for target event in supplied PDF.
+Schnannerbach,AT,28,no,Alteration of channel dynamics,Feedback,Transportation,"Historical chronicle only (1944/1969/1986 Rosanna backwater, not 2005 event)."
+Schnannerbach,AT,29,no,Alteration of channel dynamics,Process-structure,Transportation,Absent: no road tunnels or Rosanna river diversion documented in IAN 109.
+Schnannerbach,AT,30,no,Positive Impact on permanent or temporary infrastructure,Process-structure,Transportation,Contradicted: no control structures or bridges collapsed in 2005 (1990 washout; 2005 bridge only silted/cleared).
+Firschnitzbach,AT,31,yes,Unstable pre-event conditions,Process-process,Transportation,Core process documented for target event in supplied PDF.
+Firschnitzbach,AT,32,no,Material Mobilization,Process-topography,Erosion,Absent from 2020 event narrative (generic susceptibility on p. 1 and 1953 incision on p. 2 only).
+Firschnitzbach,AT,33,no,Positive Impact on permanent or temporary infrastructure,Process-structure,Transportation,"Contradicted: arch dam partially filled (~7,000 m^3) with outflow through dam opening, not overtopped."
+Firschnitzbach,AT,34,yes,Negative Impact on permanent or temporary infrastructure,Process-structure,Deposition,Core process documented for target event in supplied PDF.
+Firschnitzbach,AT,35,yes,Positive Impact on permanent or temporary infrastructure,Process-structure,Transportation,Core process documented for target event in supplied PDF.
+Firschnitzbach,AT,36,yes,Negative Impact on permanent or temporary infrastructure,Process-structure,Deposition,Core process documented for target event in supplied PDF.
+Firschnitzbach,AT,37,yes,Negative Impact on permanent or temporary infrastructure,Process-structure,Transportation,Core process documented for target event in supplied PDF.
+Firschnitzbach,AT,38,yes,Alteration of channel dynamics,Process-topography,Deposition,Core process documented for target event in supplied PDF.
+Firschnitzbach,AT,39,yes,Impact on permanent or temporary infrastructure,Process-structure,Transportation,Core process documented for target event in supplied PDF.
+Maierhofgraben,AT,40,yes,Triggering Event,Process-topography,Erosion,Core process documented for target event in supplied PDF.
+Maierhofgraben,AT,41,yes,Sediment Surge,Process-topography,Transportation,Core process documented for target event in supplied PDF.
+Maierhofgraben,AT,42,yes,Material Mobilization,Process-topography,Erosion,Core process documented for target event in supplied PDF.
+Maierhofgraben,AT,43,yes,Sediment Surge,Process-topography,Transportation,Core process documented for target event in supplied PDF.
+Maierhofgraben,AT,44,yes,Negative Impact on permanent or temporary infrastructure,Process-structure,Deposition,Core process documented for target event in supplied PDF.
+Maierhofgraben,AT,45,yes,Sediment Surge,Process-process,Transportation,Core process documented for target event in supplied PDF.
+Maierhofgraben,AT,46,no,Positive Impact on permanent or temporary infrastructure,Process-structure,Transportation,Absent from 2017 event narrative (static inventory parenthetical only; narrative says dams performed very well).
+Maierhofgraben,AT,47,yes,Changes in Geomorphology,Process-topography,Erosion,Core process documented for target event in supplied PDF.
+Maierhofgraben,AT,48,yes,Alteration of channel dynamics,Process-topography,Transportation,Core process documented for target event in supplied PDF.
+Maierhofgraben,AT,49,yes,Negative Impact on permanent or temporary infrastructure,Process-structure,Dysconnectivity,Core process documented for target event in supplied PDF.
+Maierhofgraben,AT,50,yes,Alteration of channel dynamics,Process-topography,Transportation,Core process documented for target event in supplied PDF.
+Glyssibach,CH,51,yes,Sediment Surge,Process-process,Transportation,Core process documented for target event in supplied PDF.
+Glyssibach,CH,52,no,Negative Impact on permanent or temporary infrastructure,Process-structure,Deposition,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Glyssibach,CH,53,no,Material Mobilization,Process-process,Erosion,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Glyssibach,CH,54,no,Material Mobilization,Process-topography,Erosion,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Glyssibach,CH,55,no,Alteration of channel dynamics,Process-topography,Dysconnectivity,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Glyssibach,CH,56,yes,Alteration of channel dynamics,Process-topography,Erosion,Core process documented for target event in supplied PDF.
+Glyssibach,CH,57,no,Alteration of channel dynamics,Process-topography,Deposition,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Glyssibach,CH,58,no,Positive Impact on permanent or temporary infrastructure,Process-structure,Transportation,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Glyssibach,CH,59,no,Negative Impact on permanent or temporary infrastructure,Process-structure,Deposition,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Glyssibach,CH,60,yes,Alteration of channel dynamics,Process-structure,Transportation,Core process documented for target event in supplied PDF.
+Rotlauibach,CH,61,no,Triggering Event,Process-process,Transportation,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Rotlauibach,CH,62,yes,Material Mobilization,Process-topography,Erosion,Core process documented for target event in supplied PDF.
+Rotlauibach,CH,63,yes,Material Mobilization,Process-process,Transportation,Core process documented for target event in supplied PDF.
+Rotlauibach,CH,64,no,Favourable Topography,Process-topography,Transportation,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Rotlauibach,CH,65,no,Alteration of channel dynamics,Process-topography,Transportation,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Rotlauibach,CH,66,yes,Alteration of channel dynamics,Process-topography,Dysconnectivity,Core process documented for target event in supplied PDF.
+Rotlauibach,CH,67,no,Alteration of channel dynamics,Feedback,Transportation,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Rotlauibach,CH,68,yes,Negative Impact on permanent or temporary infrastructure,Process-structure,Transportation,Core process documented for target event in supplied PDF.
+Rotlauibach,CH,69,no,Positive Impact on permanent or temporary infrastructure,Process-structure,Deposition,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Rotlauibach,CH,70,no,Negative Impact on permanent or temporary infrastructure,Process-structure,Transportation,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Trachtbach,CH,71,yes,Sediment Surge,Process-process,Transportation,Core process documented for target event in supplied PDF.
+Trachtbach,CH,72,no,Material Mobilization,Process-process,Erosion,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Trachtbach,CH,73,no,Changes in geomorphology,Process-topography,Deposition,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Trachtbach,CH,74,no,Positive Impact on permanent or temporary infrastructure,Process-structure,Transportation,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Trachtbach,CH,75,no,Alteration of channel dynamics,Process-topography,Deposition,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Trachtbach,CH,76,no,Alteration of channel dynamics,Process-structure,Deposition,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Trachtbach,CH,77,no,Alteration of channel dynamics,Process-topography,Transportation,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Trachtbach,CH,78,no,Negative impact on permanent or temporary infrastructure,Process-structure,Dysconnectivity,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Trachtbach,CH,79,no,Negative impact on permanent or temporary infrastructure,Feedback,Dysconnectivity,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).
+Trachtbach,CH,80,no,Post-event redistribution,Process-topography,Deposition,Absent from 5-7 pp. BAFU/WSL national synthesis excerpt (requires unavailable cantonal LLE report).

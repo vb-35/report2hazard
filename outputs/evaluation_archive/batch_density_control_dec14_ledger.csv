@@ -1,0 +1,10 @@
+event,arm,segments,ref_covered,ref_evidenced,causal_valid,causal_total,t1_t5_ok,t1_t5_max,score_completeness,score_causality,score_factual_support,score_terminology_clarity,score_taxonomy_rules,blind_total_20
+Schnannerbach,direct_glossary_12k,8,4,4,5,8,21,24,2.8,2.2,2.3,2.5,2.6,12.4
+Schnannerbach,pre_translate,10,4,4,10,11,29,30,3.6,3.3,2.5,3.6,3.7,16.7
+Schnannerbach,direct_glossary_6k,12,4,4,10,12,32,36,3.8,2.0,3.4,2.0,2.5,13.7
+Maierhofgraben,direct_glossary_12k,13,9,10,11,13,34,39,3.3,2.8,3.5,3.4,3.0,16.0
+Maierhofgraben,pre_translate,14,10,10,12,15,36,42,3.8,2.7,2.3,2.8,2.8,14.4
+Maierhofgraben,direct_glossary_6k,11,9,10,9,13,31,33,3.0,2.1,2.0,2.1,3.2,12.4
+Schallerbach,direct_glossary_12k,12,8,10,10,13,25,36,2.7,2.8,2.3,2.5,2.4,12.7
+Schallerbach,pre_translate,12,10,10,8,11,27,36,3.7,2.3,3.4,2.9,2.9,15.2
+Schallerbach,direct_glossary_6k,15,9,10,13,17,35,45,3.2,2.6,3.0,2.8,3.0,14.6

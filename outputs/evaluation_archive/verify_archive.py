@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Portable, stdlib-only verification script for the Report2Hazard evaluation archive.
+Reads ONLY files in Path(__file__).parent (zero hardcoded paths, zero external dependencies)
+and asserts manuscript totals, country splits (AT/CH), Table 1-2 & Table S2 metrics,
+sensitivity checks, unlinked starting stages, wins, and pairwise Jaccard stability statistics.
+"""
+from __future__ import annotations
+
+import csv
+import json
+from collections import Counter
+from decimal import Decimal, ROUND_HALF_UP
+from itertools import combinations
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def read_csv(name: str) -> list[dict[str, str]]:
+    with (HERE / name).open(encoding="utf-8", newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
+def r2(val: float) -> float:
+    return float(Decimal(str(val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def set_jaccard(a: set, b: set) -> float:
+    return len(a & b) / len(a | b) if (a | b) else 1.0
+
+
+def multiset_jaccard(c1: dict[str, int], c2: dict[str, int]) -> float:
+    keys = set(c1) | set(c2)
+    inter = sum(min(c1.get(k, 0), c2.get(k, 0)) for k in keys)
+    union = sum(max(c1.get(k, 0), c2.get(k, 0)) for k in keys)
+    return inter / union if union else 1.0
+
+
+def main() -> None:
+    # 1. Reference eligibility (47/80)
+    ref = read_csv("reference_47_eligibility_ledger.csv")
+    assert len(ref) == 80
+    ev_all = sum(1 for r in ref if r["evidenced_in_pdf"] == "yes")
+    ev_at = sum(1 for r in ref if r["country"] == "AT" and r["evidenced_in_pdf"] == "yes")
+    ev_ch = sum(1 for r in ref if r["country"] == "CH" and r["evidenced_in_pdf"] == "yes")
+    assert (ev_all, ev_at, ev_ch) == (47, 39, 8)
+    print(f"[OK] Reference eligibility: {ev_all}/80 evidenced ({ev_at}/50 AT, {ev_ch}/30 CH)")
+
+    # 2. Dec 14 translation ablation (24 runs) + 3-event batch-density control (9 rows)
+    abl = read_csv("translation_ablation_dec14_ledger.csv")
+    assert len(abl) == 24
+    by_arm = {}
+    for arm in ("pre_translate", "direct_raw", "direct_glossary"):
+        sub = [r for r in abl if r["arm"] == arm]
+        at_s = [r for r in sub if r["country"] == "AT"]
+        ch_s = [r for r in sub if r["country"] == "CH"]
+        by_arm[arm] = {
+            "tok": sum(int(r["total_tokens"]) for r in sub),
+            "wall": round(sum(float(r["wall_seconds"]) for r in sub), 1),
+            "calls": sum(int(r["llm_calls"]) for r in sub),
+            "fb": sum(int(r["citation_fallbacks"]) for r in sub),
+            "segs": sum(int(r["segments"]) for r in sub),
+            "spur": sum(int(r["spurious_segments"]) for r in sub),
+            "rec": sum(int(r["ref_covered"]) for r in sub),
+            "rec_at": sum(int(r["ref_covered"]) for r in at_s),
+            "rec_ch": sum(int(r["ref_covered"]) for r in ch_s),
+            "ev": sum(int(r["causal_valid"]) for r in sub),
+            "et": sum(int(r["causal_total"]) for r in sub),
+            "ev_at": sum(int(r["causal_valid"]) for r in at_s),
+            "et_at": sum(int(r["causal_total"]) for r in at_s),
+            "ev_ch": sum(int(r["causal_valid"]) for r in ch_s),
+            "et_ch": sum(int(r["causal_total"]) for r in ch_s),
+            "t_ok": sum(int(r["t1_t5_ok"]) for r in sub),
+            "t_mx": sum(int(r["t1_t5_max"]) for r in sub),
+            "rt_ok": sum(int(r["ref_tax_ok"]) for r in sub),
+            "rt_mx": sum(int(r["ref_tax_max"]) for r in sub),
+            "qe": sum(int(r["exact_quotes"]) for r in sub),
+            "qf": sum(int(r["casefold_quotes"]) for r in sub),
+            "qt": sum(int(r["total_quotes"]) for r in sub),
+            "mean20": r2(sum(float(r["blind_total_20"]) for r in sub) / 8),
+            "at20": r2(sum(float(r["blind_total_20"]) for r in at_s) / 5),
+            "ch20": r2(sum(float(r["blind_total_20"]) for r in ch_s) / 3),
+        }
+    pt, dr, dg = by_arm["pre_translate"], by_arm["direct_raw"], by_arm["direct_glossary"]
+    tok_drop = (dg["tok"] - pt["tok"]) / pt["tok"] * 100
+    wall_drop = (dg["wall"] - pt["wall"]) / pt["wall"] * 100
+    fb_drop = (dg["fb"] - pt["fb"]) / pt["fb"] * 100
+    assert abs(tok_drop - (-40.7)) < 0.1 and abs(wall_drop - (-33.2)) < 0.1 and abs(fb_drop - (-53.0)) < 0.1
+    assert (dg["segs"], dg["spur"], dg["rec"], dg["rec_at"], dg["rec_ch"]) == (86, 0, 42, 36, 6)
+    assert (dg["ev"], dg["et"], dg["ev_at"], dg["et_at"], dg["ev_ch"], dg["et_ch"]) == (68, 90, 41, 55, 27, 35)
+    assert (dg["t_ok"], dg["t_mx"], dg["rt_ok"], dg["rt_mx"], dg["qe"], dg["qf"], dg["qt"]) == (224, 258, 69, 126, 277, 278, 278)
+    assert (dg["mean20"], dg["at20"], dg["ch20"]) == (13.99, 14.98, 12.33)
+    assert (dr["mean20"], dr["at20"], dr["ch20"], dr["spur"], dr["ev"], dr["et"]) == (14.04, 14.02, 14.07, 3, 69, 83)
+    assert (pt["mean20"], pt["at20"], pt["ch20"], pt["spur"], pt["ev"], pt["et"]) == (14.55, 15.44, 13.07, 2, 74, 93)
+    print(f"[OK] Dec 14 translation ablation: tokens {tok_drop:.1f}%, wall {wall_drop:.1f}%, fb {fb_drop:.1f}%, dg={dg['segs']} segs / {dg['ev']}/{dg['et']} edges (AT {dg['ev_at']}/{dg['et_at']}, CH {dg['ev_ch']}/{dg['et_ch']}) / quotes {dg['qe']}/{dg['qt']}")
+
+    bc = read_csv("batch_density_control_dec14_ledger.csv")
+    assert len(bc) == 9
+    bc_comp = {
+        arm: r2(sum(float(r["score_completeness"]) for r in bc if r["arm"] == arm) / 3)
+        for arm in ("direct_glossary_12k", "direct_glossary_6k", "pre_translate")
+    }
+    assert bc_comp == {"direct_glossary_12k": 2.93, "direct_glossary_6k": 3.33, "pre_translate": 3.70}
+    print(f"[OK] Dec 14 3-event batch control completeness: 12k={bc_comp['direct_glossary_12k']:.2f} -> 6k={bc_comp['direct_glossary_6k']:.2f} vs pre_translate={bc_comp['pre_translate']:.2f}")
+
+    # 3. Commit-28e0347 Co-Shuffled 3-Arm Benchmark (24 runs; All-8, AT-5, AT-4 excl. Schnannerbach, CH-3)
+    b3 = read_csv("benchmark_28e0347_3arm_blind_ledger.csv")
+    assert len(b3) == 24
+    def agg(arm: str, pred=lambda r: True):
+        sub = [r for r in b3 if r["arm"] == arm and pred(r)]
+        return {
+            "segs": sum(int(r["segments"]) for r in sub),
+            "starts": sum(int(r["starting_stages"]) for r in sub),
+            "spur": sum(int(r["spurious_document_segments"]) for r in sub),
+            "rec": sum(int(r["ref_covered"]) for r in sub),
+            "ref_e": sum(int(r["ref_evidenced"]) for r in sub),
+            "cv": sum(int(r["causal_valid"]) for r in sub),
+            "ct": sum(int(r["causal_total"]) for r in sub),
+            "tok": sum(int(r["t1_t5_ok"]) for r in sub),
+            "tmx": sum(int(r["t1_t5_max"]) for r in sub),
+            "rt_ok": sum(int(r["ref_tax_ok"]) for r in sub),
+            "rt_mx": sum(int(r["ref_tax_max"]) for r in sub),
+            "qe": sum(int(r["exact_quotes"]) for r in sub),
+            "qf": sum(int(r["casefold_quotes"]) for r in sub),
+            "qt": sum(int(r["total_quotes"]) for r in sub),
+            "fb": sum(int(r["citation_fallbacks"]) for r in sub),
+            "rep": sum(int(r["repairs"]) for r in sub),
+            "wins": sum(1 for r in sub if int(r["blind_rank"]) == 1),
+            "wall": round(sum(float(r["wall_seconds"]) for r in sub), 1),
+            "m20": r2(sum(float(r["blind_total_20"]) for r in sub) / len(sub)),
+            "mcaus": r2(sum(float(r["score_causality"]) for r in sub) / len(sub)),
+            "hm": sum(int(r["hm_km_unit_errors"]) for r in sub),
+        }
+
+    q_all, cs_all, ca_all = agg("qwen_staged_28e0347"), agg("claude_staged_28e0347"), agg("claude_agent_28e0347")
+    assert (q_all["segs"], q_all["starts"], q_all["rec"], q_all["cv"], q_all["ct"], q_all["tok"], q_all["tmx"], q_all["rt_ok"], q_all["rt_mx"], q_all["qe"], q_all["qf"], q_all["fb"], q_all["wins"], q_all["hm"], q_all["m20"], q_all["mcaus"]) == (93, 10, 45, 74, 93, 225, 279, 72, 135, 256, 258, 27, 0, 0, 12.86, 2.29)
+    assert (cs_all["segs"], cs_all["starts"], cs_all["rec"], cs_all["cv"], cs_all["ct"], cs_all["tok"], cs_all["tmx"], cs_all["rt_ok"], cs_all["rt_mx"], cs_all["qe"], cs_all["fb"], cs_all["rep"], cs_all["wins"], cs_all["hm"], cs_all["m20"], cs_all["mcaus"]) == (98, 23, 45, 97, 103, 282, 294, 61, 135, 393, 1, 14, 3, 0, 17.14, 3.03)
+    assert (ca_all["segs"], ca_all["starts"], ca_all["spur"], ca_all["rec"], ca_all["cv"], ca_all["ct"], ca_all["tok"], ca_all["tmx"], ca_all["rt_ok"], ca_all["rt_mx"], ca_all["qe"], ca_all["fb"], ca_all["wins"], ca_all["m20"], ca_all["mcaus"]) == (78, 10, 1, 44, 76, 90, 227, 234, 65, 132, 284, 0, 5, 17.96, 3.26)
+
+    for ctry, exp in [
+        ("AT", ((47, 60, 13.52, 6, 2.44), (63, 68, 18.02, 10, 3.30), (55, 68, 17.20, 7, 2.94))),
+        ("CH", ((27, 33, 11.77, 4, 2.03), (34, 35, 15.67, 13, 2.57), (21, 22, 19.23, 3, 3.80))),
+    ]:
+        for arm, e in zip(("qwen_staged_28e0347", "claude_staged_28e0347", "claude_agent_28e0347"), exp):
+            a = agg(arm, lambda r, c=ctry: r["country"] == c)
+            assert (a["cv"], a["ct"], a["m20"], a["starts"], a["mcaus"]) == e, (ctry, arm, a, e)
+
+    q_at4 = agg("qwen_staged_28e0347", lambda r: r["country"] == "AT" and r["event"] != "Schnannerbach")
+    cs_at4 = agg("claude_staged_28e0347", lambda r: r["country"] == "AT" and r["event"] != "Schnannerbach")
+    ca_at4 = agg("claude_agent_28e0347", lambda r: r["country"] == "AT" and r["event"] != "Schnannerbach")
+    assert (q_at4["cv"], q_at4["ct"], q_at4["m20"]) == (40, 50, 13.58)
+    assert (cs_at4["cv"], cs_at4["ct"], cs_at4["m20"]) == (55, 60, 18.28)
+    assert (ca_at4["cv"], ca_at4["ct"], ca_at4["m20"]) == (46, 57, 17.00)
+    assert r2(cs_at4["m20"] - q_at4["m20"]) == 4.70
+    print(f"[OK] Commit-28e0347 3-arm benchmark verified (All-8 + AT/CH + starts 10/23/10 + AT-excl-Schnannerbach: 13.58 -> 18.28, +4.70/20)")
+
+    # 4. Swiss anonymized CLI-agent control
+    sw = read_csv("swiss_anon_agent_control.csv")
+    assert len(sw) == 6
+    sw_map = {(r["event"], r["condition"]): (int(r["target_catchment_segments"]), int(r["total_segments"]), r["pdf_opened_directly"]) for r in sw}
+    assert sw_map[("Glyssibach", "named_folder")] == (5, 6, "no") and sw_map[("Glyssibach", "anonymized_folder")] == (4, 14, "no")
+    assert sw_map[("Trachtbach", "named_folder")] == (4, 5, "attempted_failed") and sw_map[("Trachtbach", "anonymized_folder")] == (2, 12, "no")
+    assert sw_map[("Rotlauibach", "named_folder")] == (4, 8, "no") and sw_map[("Rotlauibach", "anonymized_folder")] == (6, 8, "attempted_failed")
+    print("[OK] Swiss anonymized CLI-agent control verified (incl. attempted_failed on Trachtbach named & Rotlauibach case_2)")
+
+    # 5. Repeatability 9 runs + Jaccard recomputation
+    rep = read_csv("repeatability_28e0347_9runs.csv")
+    assert len(rep) == 9
+    assert sum(int(r["segments"]) for r in rep) == 105
+    assert sum(int(r["edges"]) for r in rep) == 108
+    assert sum(int(r["exact_quotes"]) for r in rep) == 280 and sum(int(r["total_quotes"]) for r in rep) == 280
+    assert sum(int(r["repairs"]) for r in rep) == 7
+    assert sum(1 for r in rep if r["status"] == "pass") == 8
+    assert abs(sum(float(r["wall_seconds"]) for r in rep) - 4266.1) < 0.2
+    j_res = {}
+    for ev in ("Firschnitzbach", "Glyssibach", "Seigesbach"):
+        sub = [r for r in rep if r["event"] == ev]
+        assert len({r["r0_seg_batch_prompt_tokens"] for r in sub}) == 1
+        pages = [set(json.loads(r["cited_pages_json"])) for r in sub]
+        cats = [json.loads(r["cat_counts_json"]) for r in sub]
+        ints = [json.loads(r["int_counts_json"]) for r in sub]
+        seds = [json.loads(r["sed_counts_json"]) for r in sub]
+        j_res[ev] = (
+            r2(sum(set_jaccard(a, b) for a, b in combinations(pages, 2)) / 3),
+            r2(sum(multiset_jaccard(a, b) for a, b in combinations(cats, 2)) / 3),
+            r2(sum(multiset_jaccard(a, b) for a, b in combinations(ints, 2)) / 3),
+            r2(sum(multiset_jaccard(a, b) for a, b in combinations(seds, 2)) / 3),
+        )
+    assert j_res == {
+        "Firschnitzbach": (0.52, 0.88, 0.83, 0.69),
+        "Glyssibach": (0.90, 0.68, 0.80, 0.75),
+        "Seigesbach": (0.82, 0.68, 0.69, 0.65),
+    }
+    print(f"[OK] Repeatability 9 runs verified: 105 segs, 108 edges, 280/280 quotes, Jaccards={j_res}")
+
+    # 6. Spatial audit (80 segments / 67 features under uniform 3-condition rule) + Table 2 per-event summary
+    sp = read_csv("spatial_audit_80_segments_67_features.csv")
+    feats = [r for r in sp if r["part_id"] != "UNRESOLVED"]
+    unres = [r for r in sp if r["part_id"] == "UNRESOLVED"]
+    assert len(feats) == 67 and len(unres) == 16
+    supp = [r for r in feats if r["audit_verdict"] == "source_supported"]
+    errs = [r for r in feats if r["audit_verdict"] == "substantive_error"]
+    ext_s = [r for r in supp if r["geometry_role"] == "event_extent"]
+    loc_s = [r for r in supp if r["geometry_role"] == "location"]
+    cls_c = Counter(r["primary_error_class"] for r in errs)
+    unmech = [r for r in errs if r["mechanism_supported_in_pdf"] in ("no", "partial_contradicted")]
+    seg_v = {}
+    for r in sp:
+        k = (r["event"], r["seg_id"])
+        if r["audit_verdict"] == "justified_abstention":
+            seg_v[k] = "justified_abstention"
+        elif r["audit_verdict"] == "substantive_error":
+            seg_v[k] = "substantive_error"
+        else:
+            seg_v.setdefault(k, "source_supported")
+    scnt = Counter(seg_v.values())
+    assert (len(supp), len(errs), len(ext_s), len(loc_s), len(unmech)) == (33, 34, 3, 30, 11)
+    assert (sum(1 for r in supp if r["country"] == "AT"), sum(1 for r in supp if r["country"] == "CH")) == (27, 6)
+    assert (sum(1 for r in errs if r["country"] == "AT"), sum(1 for r in errs if r["country"] == "CH")) == (24, 10)
+    assert dict(cls_c) == {
+        "overbroad_or_unsupported": 19,
+        "stream_stationing_offset": 8,
+        "metadata_confidence_contradiction": 5,
+        "historical_bleed_through": 2,
+    }
+    assert dict(scnt) == {"source_supported": 32, "substantive_error": 32, "justified_abstention": 16}
+
+    sev = read_csv("spatial_event_summary.csv")
+    assert len(sev) == 8
+    assert sum(int(r["seg_supported"]) for r in sev) == 32
+    assert sum(int(r["seg_error"]) for r in sev) == 32
+    assert sum(int(r["seg_unresolved"]) for r in sev) == 16
+    assert sum(int(r["feat_supported"]) for r in sev) == 33
+    assert sum(int(r["feat_error"]) for r in sev) == 34
+    assert sum(int(r["feat_hypotheses"]) for r in sev) == 29
+    assert (sum(int(r["bnd_unknown"]) for r in sev), sum(int(r["bnd_low"]) for r in sev), sum(int(r["bnd_medium"]) for r in sev), sum(int(r["bnd_high"]) for r in sev)) == (55, 8, 1, 0)
+    assert (sum(int(r["auto_review_flags"]) for r in sev if r["country"] == "AT"), sum(int(r["auto_review_flags"]) for r in sev if r["country"] == "CH")) == (11, 0)
+    assert abs(sum(float(r["wall_minutes"]) for r in sev) - 270.89) < 0.05
+    print("[OK] Spatial audit & Table 2 summary verified: 33/67 (49.3%) supported, ext 3/13 (23.1%) vs loc 30/54 (55.6%), segs 32/32/16, classes 19/8/5/2, flags 11 AT / 0 CH, 270.89 min")
+
+    # 7. Oct 15 -> Oct 20 24-issue tracker
+    tr = read_csv("oct15_to_oct20_24_issues_tracker.csv")
+    assert len(tr) == 24
+    tc = Counter(r["oct20_status"] for r in tr)
+    assert dict(tc) == {"resolved": 11, "partially_resolved": 11, "persisted": 2}
+    print("[OK] Oct 15 -> Oct 20 24-issue tracker verified: 11 resolved, 11 partially_resolved, 2 persisted")
+    print("\nALL ARCHIVE VERIFICATIONS PASSED SUCCESSFULLY.")
+
+
+if __name__ == "__main__":
+    main()
