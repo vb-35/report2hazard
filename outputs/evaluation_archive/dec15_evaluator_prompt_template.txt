@@ -1,0 +1,38 @@
+# Verbatim December 15, 2026 Co-Shuffled 3-Arm Blind Evaluator Prompt Template
+
+All eight independent event-level `gemini-4-neon` read-only evaluators received the identical core prompt below, with `{Event}` and `{ref_evidenced}` substituted per event and the three symmetric event-group diagnostic clauses listed at the bottom applied identically across `Arm_1`, `Arm_2`, and `Arm_3`.
+
+---
+
+## Core Prompt (Identical Across All 8 Events)
+
+You are a strict, independent geomorphology and hazard-informatics blind evaluator (`gemini-4-neon`).
+Read ONLY these two files (do NOT read any other files, blind keys, or prior audits):
+1. `/home/vbordier/report2hazard/multi_hazard_pipeline/config.py` (for the exact 3-axis taxonomy decision rules `T1–T5` and allowed labels).
+2. `/home/vbordier/report2hazard/outputs/qwen_28e0347_benchmark/joint_blind_packets/{Event}.json` (contains complete original German `source_chunks`, the raw reference segments with fixed binary `evidenced_in_pdf` flags, and 3 anonymized candidate arms: `Arm_1`, `Arm_2`, `Arm_3`).
+
+Evaluate `Arm_1`, `Arm_2`, and `Arm_3` head-to-head purely against the German `source_chunks`, `reference_segments`, and `T1–T5` rules in `config.py`.
+Apply these exact adjudication rules:
+- **Reference coverage (`ref_mapping` & `ref_covered_count`):** For EVERY reference segment where `evidenced_in_pdf == true`, list the candidate segment ID(s) that capture its core evidenced geomorphic process (put the primary/best-matching segment ID FIRST; empty list `[]` if missed). `ref_covered_count` = number of `evidenced_in_pdf == true` references with non-empty mapping.
+- **Document-level spurious stages (`spurious_document_segments`):** Count ONLY candidate segments whose core process is fabricated or unsupported anywhere in `source_chunks` (0 if all stages are grounded in `source_chunks`).
+- **Causal edge validity (`causal_links`):** Adjudicate EVERY directed predecessor link `(pred -> seg)` in `predecessor_segment_ids`. Mark an edge `valid` ONLY if the supplied German text supports a direct causal relation (not mere chronology, adjacency, spatial/causal inversion, or unsupported trigger link). List every invalid edge as `"pred->seg: concise reason"`. Verify `total == sum(len(predecessor_segment_ids))`.
+- **`T1–T5` rule compliance (`rule_t1_t5_compliance`):** Check EVERY `(segment x axis)` assignment against `config.py` rules `T1–T5`. Report `n_segments`, `generalized_category_ok`, `interaction_type_ok`, `sediment_transport_phase_ok`.
+- **Unit/terminology slips:** Explicitly check for any `hm -> km` stationing conversion errors and geomorphic term slips.
+- **5-axis scores (`0.0–4.0` each, `0.1`-point precision, `total_score_out_of_20` = exact sum):** `completeness`, `causality`, `factual_support`, `terminology_clarity`, `taxonomy_rules`.
+
+Return ONLY a single valid JSON object (no markdown outside the JSON block) with the exact schema `{event, ref_evidenced, arms: {Arm_1, Arm_2, Arm_3}, blind_ranking}`.
+
+---
+
+## Event-Specific Symmetric Substitutions (Applied Identically to Arm_1, Arm_2, and Arm_3 Within Each Event)
+
+1. **Seigesbach (`ref_evidenced = 8`):**
+   - Unit/terminology bullet specified: `Explicitly check for any hm -> km stationing conversion errors (excluding genuine L13 km 11.0) and chronological/causal inversions (e.g. saturation->storm, 6/7 June, surge order, 22:45 L13 bundling).`
+2. **Schnannerbach (`ref_evidenced = 4`):**
+   - Unit/terminology bullet specified: `Explicitly check for any hm -> km stationing conversion errors (hm misrendered as km on a 35 hm stream) and geomorphic term slips.`
+3. **Firschnitzbach (`ref_evidenced = 7`):**
+   - Spurious-stage bullet specified: `Count ONLY candidate segments whose core process is fabricated or unsupported anywhere in source_chunks (e.g., an event-stage claim inferred from static catchment background rather than 2020 event evidence; 0 if all stages are grounded in 2020 evidence in source_chunks).`
+4. **Schallerbach (`ref_evidenced = 10`) & Maierhofgraben (`ref_evidenced = 10`):**
+   - Used the exact core prompt with no additional event-specific cues.
+5. **Swiss Synthesis Excerpts — Glyssibach (`ref_evidenced = 3`), Rotlauibach (`ref_evidenced = 4`), Trachtbach (`ref_evidenced = 1`):**
+   - Packet description noted `from the Swiss 2005 BAFU/WSL national synthesis excerpt`; reference coverage specified `for {Event}`; spurious-stage bullet specified `(genuine secondary Swiss catchments present in source_chunks are NOT document-spurious, though off-target breadth can be reflected in completeness/causality granularity)`; causal-edge bullet specified `(not mere chronology, adjacency, or unsupported cross-catchment link)`; unit/terminology `hm -> km` bullet omitted (Swiss synthesis excerpts contain no `hm` stationing).

@@ -80,6 +80,10 @@ def main() -> None:
             "mean20": r2(sum(float(r["blind_total_20"]) for r in sub) / 8),
             "at20": r2(sum(float(r["blind_total_20"]) for r in at_s) / 5),
             "ch20": r2(sum(float(r["blind_total_20"]) for r in ch_s) / 3),
+            "starts": sum(int(r["starting_stages"]) for r in sub),
+            "starts_at": sum(int(r["starting_stages"]) for r in at_s),
+            "starts_ch": sum(int(r["starting_stages"]) for r in ch_s),
+            "branch": sum(int(r["branching_stages"]) for r in sub),
         }
     pt, dr, dg = by_arm["pre_translate"], by_arm["direct_raw"], by_arm["direct_glossary"]
     tok_drop = (dg["tok"] - pt["tok"]) / pt["tok"] * 100
@@ -90,9 +94,12 @@ def main() -> None:
     assert (dg["ev"], dg["et"], dg["ev_at"], dg["et_at"], dg["ev_ch"], dg["et_ch"]) == (68, 90, 41, 55, 27, 35)
     assert (dg["t_ok"], dg["t_mx"], dg["rt_ok"], dg["rt_mx"], dg["qe"], dg["qf"], dg["qt"]) == (224, 258, 69, 126, 277, 278, 278)
     assert (dg["mean20"], dg["at20"], dg["ch20"]) == (13.99, 14.98, 12.33)
+    assert (dg["starts"], dg["starts_at"], dg["starts_ch"], dg["branch"]) == (11, 7, 4, 18)
+    assert (dr["starts"], dr["starts_at"], dr["starts_ch"]) == (10, 7, 3)
+    assert (pt["starts"], pt["starts_at"], pt["starts_ch"]) == (12, 5, 7)
     assert (dr["mean20"], dr["at20"], dr["ch20"], dr["spur"], dr["ev"], dr["et"]) == (14.04, 14.02, 14.07, 3, 69, 83)
     assert (pt["mean20"], pt["at20"], pt["ch20"], pt["spur"], pt["ev"], pt["et"]) == (14.55, 15.44, 13.07, 2, 74, 93)
-    print(f"[OK] Dec 14 translation ablation: tokens {tok_drop:.1f}%, wall {wall_drop:.1f}%, fb {fb_drop:.1f}%, dg={dg['segs']} segs / {dg['ev']}/{dg['et']} edges (AT {dg['ev_at']}/{dg['et_at']}, CH {dg['ev_ch']}/{dg['et_ch']}) / quotes {dg['qe']}/{dg['qt']}")
+    print(f"[OK] Dec 14 translation ablation: tokens {tok_drop:.1f}%, wall {wall_drop:.1f}%, fb {fb_drop:.1f}%, dg={dg['segs']} segs (11 starts, 18 branching) / {dg['ev']}/{dg['et']} edges / quotes {dg['qe']}/{dg['qt']}")
 
     bc = read_csv("batch_density_control_dec14_ledger.csv")
     assert len(bc) == 9
@@ -224,9 +231,54 @@ def main() -> None:
         "historical_bleed_through": 2,
     }
     assert dict(scnt) == {"source_supported": 32, "substantive_error": 32, "justified_abstention": 16}
+    ny_supp = sorted(r["part_id"] for r in feats if r["mechanism_supported_in_pdf"] == "narrowed_yes" and r["audit_verdict"] == "source_supported")
+    ny_err = sorted(r["part_id"] for r in feats if r["mechanism_supported_in_pdf"] == "narrowed_yes" and r["audit_verdict"] == "substantive_error")
+    assert ny_supp == ["15a", "21a", "51a", "70a", "75a", "80a"], ny_supp
+    assert ny_err == ["56a", "71a"], ny_err
 
     sev = read_csv("spatial_event_summary.csv")
     assert len(sev) == 8
+    # Re-derive EVERY per-event Table 2 row directly from spatial_audit_80_segments_67_features.csv
+    bnd_rank = {"unknown": 0, "low": 1, "medium": 2, "high": 3}
+    for row in sev:
+        ev = row["event"]
+        ev_rows = [r for r in sp if r["event"] == ev]
+        ev_feats = [r for r in ev_rows if r["part_id"] != "UNRESOLVED"]
+        by_seg: dict[str, list[dict[str, str]]] = {}
+        for r in ev_rows:
+            by_seg.setdefault(r["seg_id"], []).append(r)
+        assert len(by_seg) == int(row["segments_total"]), ev
+        s_supp = s_err = s_unr = s_ext = s_loc = 0
+        bnd_c = Counter()
+        for sid, srows in by_seg.items():
+            if any(r["audit_verdict"] == "justified_abstention" for r in srows):
+                s_unr += 1
+                continue
+            if any(r["audit_verdict"] == "substantive_error" for r in srows):
+                s_err += 1
+            else:
+                s_supp += 1
+            if any(r["geometry_role"] == "event_extent" for r in srows):
+                s_ext += 1
+            else:
+                s_loc += 1
+            best_b = max((r["boundary_confidence"] for r in srows), key=lambda x: bnd_rank[x])
+            bnd_c[best_b] += 1
+        assert (s_supp, s_err, s_unr, s_ext, s_loc) == (
+            int(row["seg_supported"]), int(row["seg_error"]), int(row["seg_unresolved"]),
+            int(row["seg_event_extent"]), int(row["seg_location_only"]),
+        ), (ev, s_supp, s_err, s_unr, s_ext, s_loc, row)
+        assert (
+            sum(1 for r in ev_feats if r["audit_verdict"] == "source_supported"),
+            sum(1 for r in ev_feats if r["audit_verdict"] == "substantive_error"),
+            len(ev_feats),
+            sum(int(r["is_hypothesis"]) for r in ev_feats),
+            bnd_c["unknown"], bnd_c["low"], bnd_c["medium"], bnd_c["high"],
+        ) == (
+            int(row["feat_supported"]), int(row["feat_error"]), int(row["feat_total"]),
+            int(row["feat_hypotheses"]),
+            int(row["bnd_unknown"]), int(row["bnd_low"]), int(row["bnd_medium"]), int(row["bnd_high"]),
+        ), (ev, bnd_c, row)
     assert sum(int(r["seg_supported"]) for r in sev) == 32
     assert sum(int(r["seg_error"]) for r in sev) == 32
     assert sum(int(r["seg_unresolved"]) for r in sev) == 16
@@ -236,7 +288,7 @@ def main() -> None:
     assert (sum(int(r["bnd_unknown"]) for r in sev), sum(int(r["bnd_low"]) for r in sev), sum(int(r["bnd_medium"]) for r in sev), sum(int(r["bnd_high"]) for r in sev)) == (55, 8, 1, 0)
     assert (sum(int(r["auto_review_flags"]) for r in sev if r["country"] == "AT"), sum(int(r["auto_review_flags"]) for r in sev if r["country"] == "CH")) == (11, 0)
     assert abs(sum(float(r["wall_minutes"]) for r in sev) - 270.89) < 0.05
-    print("[OK] Spatial audit & Table 2 summary verified: 33/67 (49.3%) supported, ext 3/13 (23.1%) vs loc 30/54 (55.6%), segs 32/32/16, classes 19/8/5/2, flags 11 AT / 0 CH, 270.89 min")
+    print("[OK] Spatial audit & all 8 per-event Table 2 rows independently reconstructed and verified: 33/67 (49.3%) supported, 6 narrowed_yes (15a/21a/51a/70a/75a/80a), ext 3/13 (23.1%) vs loc 30/54 (55.6%), segs 32/32/16, classes 19/8/5/2, flags 11 AT / 0 CH, 270.89 min")
 
     # 7. Oct 15 -> Oct 20 24-issue tracker
     tr = read_csv("oct15_to_oct20_24_issues_tracker.csv")
