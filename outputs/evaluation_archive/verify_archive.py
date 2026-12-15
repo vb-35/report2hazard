@@ -105,7 +105,7 @@ def main() -> None:
     assert (dg["segs"], dg["spur"], dg["rec"], dg["rec_at"], dg["rec_ch"]) == (86, 0, 42, 36, 6)
     assert (dg["ev"], dg["et"], dg["ev_at"], dg["et_at"], dg["ev_ch"], dg["et_ch"]) == (68, 90, 41, 55, 27, 35)
     assert (dg["t_ok"], dg["t_mx"], dg["rt_ok"], dg["rt_mx"], dg["qe"], dg["qf"], dg["qt"]) == (224, 258, 69, 126, 277, 278, 278)
-    assert (dg["fb_at"], dg["fb_ch"], dg["pass_n"], dg["rep"]) == (13, 26, 7, 6)
+    assert (dg["fb_at"], dg["fb_ch"], dg["pass_n"], dg["rep"], dg["calls"], dr["calls"], pt["calls"]) == (13, 26, 7, 6, 96, 102, 174)
     assert (dg["mean20"], dg["at20"], dg["ch20"], dg["comp"], dg["caus"], dg["caus_at"], dg["caus_ch"]) == (13.99, 14.98, 12.33, 2.84, 2.49, 2.65, 2.23)
     assert (dg["starts"], dg["starts_at"], dg["starts_ch"], dg["branch"]) == (11, 7, 4, 18)
     assert (dr["starts"], dr["starts_at"], dr["starts_ch"], dr["qe"], dr["qf"], dr["qt"], dr["t_ok"], dr["t_mx"], dr["pass_n"]) == (10, 7, 3, 271, 272, 272, 213, 255, 8)
@@ -153,7 +153,6 @@ def main() -> None:
             "starts": sum(int(r["starting_stages"]) for r in sub),
             "spur": sum(int(r["spurious_document_segments"]) for r in sub),
             "rec": sum(int(r["ref_covered"]) for r in sub),
-            "ref_e": sum(int(r["ref_evidenced"]) for r in sub),
             "cv": sum(int(r["causal_valid"]) for r in sub),
             "ct": sum(int(r["causal_total"]) for r in sub),
             "tok": sum(int(r["t1_t5_ok"]) for r in sub),
@@ -257,6 +256,7 @@ def main() -> None:
     feats = [r for r in sp if r["part_id"] != "UNRESOLVED"]
     unres = [r for r in sp if r["part_id"] == "UNRESOLVED"]
     assert len(feats) == 67 and len(unres) == 16
+    assert all(r["exported_part_label"].strip() for r in feats) and all(not r["exported_part_label"].strip() for r in unres)
     supp = [r for r in feats if r["audit_verdict"] == "source_supported"]
     errs = [r for r in feats if r["audit_verdict"] == "substantive_error"]
     ext_s = [r for r in supp if r["geometry_role"] == "event_extent"]
